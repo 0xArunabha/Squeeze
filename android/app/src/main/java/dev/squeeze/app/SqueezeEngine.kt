@@ -95,9 +95,10 @@ data class BatchSummary(
     val totalInputBytes: Long,
     val totalOutputBytes: Long,
 ) {
-    val savedBytes: Long get() = totalInputBytes - totalOutputBytes
+    val savedBytes: Long
+        get() = if (items.isEmpty()) 0L else totalInputBytes - totalOutputBytes
     val savedPct: Double
-        get() = if (totalInputBytes > 0L) (savedBytes.toDouble() / totalInputBytes) * 100.0 else 0.0
+        get() = if (items.isEmpty() || totalInputBytes <= 0L) 0.0 else (savedBytes.toDouble() / totalInputBytes) * 100.0
 }
 
 object SqueezeEngine {
@@ -426,10 +427,16 @@ object SqueezeEngine {
             onProgress(inputs.size, inputs.size, "Done")
         }
 
+        val effectiveInputBytes = if (results.isEmpty()) {
+            inputs.sumOf { it.sizeBytes }
+        } else {
+            results.sumOf { it.inputBytes }
+        }
+
         return BatchSummary(
             items = results,
             errors = errors,
-            totalInputBytes = inputs.sumOf { it.sizeBytes },
+            totalInputBytes = effectiveInputBytes,
             totalOutputBytes = results.sumOf { it.outputBytes },
         )
     }

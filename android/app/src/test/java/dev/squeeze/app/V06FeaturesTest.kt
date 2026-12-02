@@ -141,6 +141,15 @@ class V06FeaturesTest {
             listOf(InputOrigin.SCANNER to "Camera Scan", InputOrigin.PDF_FILES to "Local PDFs"),
         )
         assertEquals(InputOrigin.MIXED to "Scanned + PDF Files", mixed)
+
+        val failedSummary = BatchSummary(
+            items = emptyList(),
+            errors = listOf("PDF merge failed"),
+            totalInputBytes = 1_240_000L,
+            totalOutputBytes = 0L,
+        )
+        assertEquals(0L, failedSummary.savedBytes)
+        assertEquals(0.0, failedSummary.savedPct, 0.0001)
     }
 
     @Test

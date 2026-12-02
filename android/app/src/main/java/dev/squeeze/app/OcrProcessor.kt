@@ -5,6 +5,7 @@ import com.google.android.gms.tasks.Task
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.util.Locale
@@ -26,24 +27,28 @@ data class OcrPageResult(
 
 object OcrProcessor {
     suspend fun recognizeBitmap(bitmap: Bitmap): OcrPageResult {
-        val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+        var recognizer: TextRecognizer? = null
         return try {
+            val client = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+            recognizer = client
             val image = InputImage.fromBitmap(bitmap, 0)
-            val visionText = recognizer.process(image).awaitResult()
+            val visionText = client.process(image).awaitResult()
             extractPageResult(visionText, bitmap.width, bitmap.height)
         } finally {
-            runCatching { recognizer.close() }
+            runCatching { recognizer?.close() }
         }
     }
 
     fun recognizeBitmapBlocking(bitmap: Bitmap): OcrPageResult {
-        val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+        var recognizer: TextRecognizer? = null
         return try {
+            val client = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+            recognizer = client
             val image = InputImage.fromBitmap(bitmap, 0)
             val latch = java.util.concurrent.CountDownLatch(1)
             var result: Text? = null
             var error: Throwable? = null
-            recognizer.process(image)
+            client.process(image)
                 .addOnSuccessListener { txt ->
                     result = txt
                     latch.countDown()
@@ -62,7 +67,7 @@ object OcrProcessor {
         } catch (_: Throwable) {
             OcrPageResult("", emptyList())
         } finally {
-            runCatching { recognizer.close() }
+            runCatching { recognizer?.close() }
         }
     }
 

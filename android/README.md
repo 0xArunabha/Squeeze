@@ -1,6 +1,6 @@
 # Squeeze Android
 
-On-device batch image & PDF compressor, converter, and document scanner built with Kotlin + Jetpack Compose (`v0.6.4`).
+On-device batch image & PDF compressor, converter, and document scanner built with Kotlin + Jetpack Compose (`v0.6.5`).
 
 ## Features
 
