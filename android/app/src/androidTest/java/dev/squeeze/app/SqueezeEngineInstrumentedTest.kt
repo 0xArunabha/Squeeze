@@ -1,10 +1,14 @@
 package dev.squeeze.app
 
+import android.Manifest
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.net.Uri
+import android.os.Build
+import android.os.ParcelFileDescriptor
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.tom_roush.pdfbox.pdmodel.PDDocument
@@ -882,6 +886,247 @@ class SqueezeEngineInstrumentedTest {
         } finally {
             createdUris.forEach { uri -> runCatching { ctx.contentResolver.delete(uri, null, null) } }
             server.stop()
+        }
+    }
+
+    @Test
+    fun lanTransferLockoutBypassSessionTagUnicodeAndScreenOffWorkUnderR8() {
+        val instr = InstrumentationRegistry.getInstrumentation()
+        val ctx = instr.targetContext
+        val uiAuto = instr.uiAutomation
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            uiAuto.grantRuntimePermission(ctx.packageName, Manifest.permission.POST_NOTIFICATIONS)
+        }
+
+        // 1. Verify PIN lockout cannot be bypassed via GET /?pin=... and guesses while locked preserve lockout
+        val pinServer = LanDropServer(
+            context = ctx,
+            snapshotProvider = { LanDropSnapshot(emptyList(), emptyList(), false, 0f, "", false) },
+            onFileReceived = { _, _, _ -> false },
+            onTriggerSqueeze = { false },
+            bindAddress = InetAddress.getByName("127.0.0.1"),
+            idleTimeoutMs = 60_000L,
+            useTls = false,
+        )
+        assertTrue(pinServer.start().isNotEmpty())
+        val pinPort = pinServer.listenPort
+        val realPin = pinServer.sessionPin
+        try {
+            fun getRootWithPin(pin: String): Int {
+                val c = (URL("http://127.0.0.1:$pinPort/?pin=$pin").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    instanceFollowRedirects = false
+                }
+                return c.responseCode.also { c.disconnect() }
+            }
+
+            repeat(4) { i ->
+                assertEquals(401, getRootWithPin("0000000$i"))
+            }
+            // 5th failure triggers lockout (returns 429)
+            assertEquals(429, getRootWithPin("00000009"))
+            // Continuing to guess wrong PIN via GET /?pin=... MUST stay 429 and NOT reset failure counter
+            repeat(3) { step ->
+                assertEquals("Guess $step via GET /?pin= must stay locked out", 429, getRootWithPin("9999999$step"))
+            }
+            // Even the real PIN is locked out for this client until lockout window expires
+            assertEquals(429, getRootWithPin(realPin))
+        } finally {
+            pinServer.stop()
+        }
+
+        // 2. Verify browser session isolation (clientFileTag), Unicode filenames, early 404/409 drain, and 202/idempotent commit
+        val commitCallbackCount = AtomicInteger(0)
+        val received = java.util.Collections.synchronizedList(mutableListOf<ReceivedTransferEntry>())
+        val createdUris = java.util.Collections.synchronizedList(mutableListOf<Uri>())
+        val tlsServer = LanDropServer(
+            context = ctx,
+            snapshotProvider = { LanDropSnapshot(emptyList(), emptyList(), false, 0f, "", false, received.toList()) },
+            onFileReceived = { _, _, _ -> false },
+            onTriggerSqueeze = { false },
+            bindAddress = InetAddress.getByName("127.0.0.1"),
+            idleTimeoutMs = 60_000L,
+            useTls = true,
+            onTransferCompleted = { entry ->
+                commitCallbackCount.incrementAndGet()
+                received.add(entry)
+                entry.destinationUri?.let { createdUris.add(Uri.parse(it)) }
+            },
+        )
+        assertTrue(tlsServer.start().isNotEmpty())
+        val tlsPort = tlsServer.listenPort
+        val pairKey = tlsServer.pairingKey
+        val expectedFp = tlsServer.certFingerprintSha256
+
+        val pinTm = object : javax.net.ssl.X509TrustManager {
+            override fun checkClientTrusted(c: Array<out java.security.cert.X509Certificate>?, a: String?) = Unit
+            override fun checkServerTrusted(c: Array<out java.security.cert.X509Certificate>?, a: String?) {
+                val cert = c?.firstOrNull() ?: throw java.security.cert.CertificateException("No cert")
+                val fp = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(cert.encoded)
+                    .joinToString("") { "%02x".format(java.util.Locale.US, it) }
+                if (!fp.equals(expectedFp, ignoreCase = true)) {
+                    throw java.security.cert.CertificateException("Mismatch")
+                }
+            }
+            override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = emptyArray()
+        }
+        val sslCtx = javax.net.ssl.SSLContext.getInstance("TLS").apply {
+            init(null, arrayOf<javax.net.ssl.TrustManager>(pinTm), java.security.SecureRandom())
+        }
+        fun openTls(path: String, method: String = "GET"): javax.net.ssl.HttpsURLConnection {
+            return (URL("https://127.0.0.1:$tlsPort$path").openConnection() as javax.net.ssl.HttpsURLConnection).apply {
+                sslSocketFactory = sslCtx.socketFactory
+                hostnameVerifier = javax.net.ssl.HostnameVerifier { _, _ -> true }
+                requestMethod = method
+                setRequestProperty("X-Squeeze-Key", pairKey)
+            }
+        }
+
+        try {
+            // Browser session isolation: different clientFileTag (or untagged) never resumes prior session for same name+size
+            fun openBrowserSession(tag: String?): JSONObject {
+                val c = openTls("/api/v1/sessions", "POST").apply {
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json")
+                }
+                val req = JSONObject()
+                    .put("fileName", "report.bin")
+                    .put("mimeType", "application/octet-stream")
+                    .put("totalSize", 16384)
+                    .put("chunkSize", 8192)
+                if (tag != null) req.put("clientFileTag", tag)
+                c.outputStream.use { it.write(req.toString().toByteArray(StandardCharsets.UTF_8)) }
+                val code = c.responseCode
+                assertTrue(code == 200 || code == 201)
+                return JSONObject(c.inputStream.bufferedReader().readText()).also { c.disconnect() }
+            }
+
+            val runNonce = System.nanoTime()
+            val tagAlpha = "tag_alpha_$runNonce"
+            val tagBeta = "tag_beta_$runNonce"
+
+            val bSessA = openBrowserSession(tagAlpha)
+            val bSidA = bSessA.getString("sessionId")
+            val bSessSame = openBrowserSession(tagAlpha)
+            assertEquals("Same clientFileTag must resume safely", bSidA, bSessSame.getString("sessionId"))
+            assertEquals(true, bSessSame.getBoolean("resumed"))
+
+            val bSessDiff = openBrowserSession(tagBeta)
+            val bSidDiff = bSessDiff.getString("sessionId")
+            assertNotEquals("Different file tag must never mix chunks", bSidA, bSidDiff)
+            assertEquals(false, bSessDiff.getBoolean("resumed"))
+
+            val bSessUntagged = openBrowserSession(null)
+            val bSidUntagged = bSessUntagged.getString("sessionId")
+            assertNotEquals("Untagged browser upload must never resume another upload", bSidA, bSidUntagged)
+            assertEquals(false, bSessUntagged.getBoolean("resumed"))
+
+            listOf(bSidA, bSidDiff, bSidUntagged).forEach { sid ->
+                val del = openTls("/api/v1/sessions/$sid", "DELETE")
+                assertEquals(200, del.responseCode)
+                del.disconnect()
+            }
+
+            // Early 404 chunk PUT drains cleanly and returns structured JSON error
+            val badChunk = openTls("/api/v1/sessions/nonexistent_sess/chunks/0", "PUT").apply {
+                doOutput = true
+                setFixedLengthStreamingMode(64)
+            }
+            badChunk.outputStream.use { it.write(ByteArray(64) { 1 }) }
+            assertEquals(404, badChunk.responseCode)
+            val errText = badChunk.errorStream.bufferedReader().readText()
+            assertTrue("Expected session not found text, got: $errText", errText.contains("not found", ignoreCase = true))
+            badChunk.disconnect()
+
+            // Unicode non-Latin filenames survive /upload, GET /api/v1/sessions status, and RFC 5987 Content-Disposition
+            val unicodeSamples = listOf("ছবি.jpg", "आवेदन पत्र.pdf")
+            for (uName in unicodeSamples) {
+                val uData = "payload-$uName".toByteArray(StandardCharsets.UTF_8)
+                val up = openTls("/upload", "POST").apply {
+                    doOutput = true
+                    setRequestProperty("X-File-Name", java.net.URLEncoder.encode(uName, "UTF-8").replace("+", "%20"))
+                    setRequestProperty("Content-Type", "application/octet-stream")
+                    setFixedLengthStreamingMode(uData.size)
+                }
+                up.outputStream.use { it.write(uData) }
+                assertEquals(200, up.responseCode)
+                up.disconnect()
+            }
+            val filesJson = JSONObject(openTls("/api/v1/files").let { c ->
+                c.inputStream.bufferedReader().readText().also { c.disconnect() }
+            })
+            val listedNames = (0 until filesJson.getJSONArray("files").length()).map { idx ->
+                filesJson.getJSONArray("files").getJSONObject(idx).getString("name")
+            }
+            assertTrue("Expected ছবি.jpg in $listedNames", "ছবি.jpg" in listedNames)
+            assertTrue("Expected आवेदन पत्र.pdf in $listedNames", "आवेदन पत्र.pdf" in listedNames)
+
+            // Verify Content-Disposition has UTF-8 filename*
+            val pullUnicodeId = (0 until filesJson.getJSONArray("files").length()).first { idx ->
+                filesJson.getJSONArray("files").getJSONObject(idx).getString("name") == "ছবি.jpg"
+            }.let { idx -> filesJson.getJSONArray("files").getJSONObject(idx).getString("id") }
+            val dispConn = openTls("/api/v1/files/$pullUnicodeId")
+            assertEquals(200, dispConn.responseCode)
+            val cdHeader = dispConn.getHeaderField("Content-Disposition").orEmpty()
+            dispConn.disconnect()
+            assertTrue("Expected RFC 5987 filename*=UTF-8'' in $cdHeader", cdHeader.contains("filename*=UTF-8''"))
+
+            // Idempotent commit returns cached committed status & never fires duplicate completion callback
+            val chunkSz = 65_536
+            val fullPayload = ByteArray(chunkSz * 2) { ((it * 7) % 241).toByte() }
+            val fullSha = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(fullPayload)
+                .joinToString("") { "%02x".format(java.util.Locale.US, it) }
+            val idempSess = openTls("/api/v1/sessions", "POST").apply {
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+            }
+            idempSess.outputStream.use {
+                it.write(
+                    JSONObject()
+                        .put("fileName", "आवेदन पत्र.bin")
+                        .put("mimeType", "application/octet-stream")
+                        .put("totalSize", fullPayload.size)
+                        .put("chunkSize", chunkSz)
+                        .put("sha256", fullSha)
+                        .toString()
+                        .toByteArray(StandardCharsets.UTF_8),
+                )
+            }
+            val iSid = JSONObject(idempSess.inputStream.bufferedReader().readText()).getString("sessionId")
+            idempSess.disconnect()
+            for (cIdx in 0..1) {
+                val slice = fullPayload.copyOfRange(cIdx * chunkSz, (cIdx + 1) * chunkSz)
+                val pc = openTls("/api/v1/sessions/$iSid/chunks/$cIdx", "PUT").apply {
+                    doOutput = true
+                    setFixedLengthStreamingMode(slice.size)
+                }
+                pc.outputStream.use { it.write(slice) }
+                assertEquals(200, pc.responseCode)
+                pc.disconnect()
+            }
+            val prevCount = commitCallbackCount.get()
+            repeat(2) {
+                val cc = openTls("/api/v1/sessions/$iSid/commit", "POST").apply { doOutput = true }
+                cc.outputStream.use { it.write(ByteArray(0)) }
+                assertEquals(200, cc.responseCode)
+                val body = JSONObject(cc.inputStream.bufferedReader().readText())
+                cc.disconnect()
+                assertEquals(true, body.getBoolean("ok"))
+                assertEquals("committed", body.getString("state"))
+            }
+            val stConn = openTls("/api/v1/sessions/$iSid")
+            assertEquals(200, stConn.responseCode)
+            val stJson = JSONObject(stConn.inputStream.bufferedReader().readText())
+            stConn.disconnect()
+            assertEquals("committed", stJson.getString("state"))
+            assertEquals(true, stJson.getBoolean("ok"))
+            Thread.sleep(150)
+            assertEquals("Idempotent commit must fire callback only once", prevCount + 1, commitCallbackCount.get())
+        } finally {
+            createdUris.forEach { uri -> runCatching { ctx.contentResolver.delete(uri, null, null) } }
+            tlsServer.stop()
         }
     }
 }

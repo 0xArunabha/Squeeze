@@ -5,7 +5,9 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.net.Uri
 import android.os.Build
+import android.os.ParcelFileDescriptor
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -61,25 +63,34 @@ class SqueezeUiTest {
             composeRule.onAllNodesWithText("Squeeze").fetchSemanticsNodes().isNotEmpty()
         }
         composeRule.onNodeWithText("Squeeze").assertIsDisplayed()
+        composeRule.onNodeWithText("Transfer").assertIsDisplayed()
         composeRule.onNodeWithText("Compress").assertIsDisplayed()
         composeRule.onNodeWithText("Records").assertIsDisplayed()
         composeRule.onNodeWithText("Photos").assertIsDisplayed()
         composeRule.onNodeWithText("PDFs").assertIsDisplayed()
         composeRule.onNodeWithText("Scan Pages").assertIsDisplayed()
-        composeRule.onNodeWithText("LAN Drop").assertIsDisplayed()
 
-        // Tap clearly labeled LAN Drop tile -> verify TLS/Browser/Destination controls -> Keep Running -> Stop
-        composeRule.onNodeWithText("LAN Drop").performClick()
+        // Tap dedicated Transfer button on top -> verify simplified dialog, Hotspot/USB expander, Browser/PIN -> Keep Running -> cross-tab banner -> Stop
+        composeRule.onNodeWithText("Transfer").performClick()
         composeRule.waitUntil(timeoutMillis = 5_000L) {
             composeRule.onAllNodesWithText("Keep Running").fetchSemanticsNodes().isNotEmpty()
         }
+        composeRule.onNodeWithText("File Transfer").assertIsDisplayed()
         composeRule.onNodeWithText("CLI & QR (TLS)").assertIsDisplayed()
-        composeRule.onNodeWithText("Browser (HTTP)").performClick()
+        composeRule.onNodeWithText("Hotspot, USB & Network Details").performScrollTo().performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            composeRule.onAllNodesWithText("Direct Hotspot").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithText("Browser (HTTP)").performScrollTo().performClick()
         composeRule.waitUntil(timeoutMillis = 5_000L) {
             composeRule.onAllNodesWithText("Require 8-digit PIN").fetchSemanticsNodes().isNotEmpty()
         }
         composeRule.onNodeWithText("CLI & QR (TLS)").performClick()
         composeRule.onNodeWithText("Keep Running").performClick()
+        // Live Transfer banner remains visible across tabs
+        composeRule.onNodeWithText("Tools").performClick()
+        composeRule.onNodeWithText("Stop").assertIsDisplayed()
+        composeRule.onNodeWithText("Compress").performClick()
         composeRule.onNodeWithText("Stop").assertIsDisplayed()
         composeRule.onNodeWithText("Stop").performClick()
 
@@ -144,8 +155,11 @@ class SqueezeUiTest {
         composeRule.waitUntil(timeoutMillis = 8_000L) {
             composeRule.onAllNodesWithText("Squeeze 1 file", substring = true).fetchSemanticsNodes().isNotEmpty()
         }
-        // Compact 2x2 quick-add grid still keeps LAN Drop clearly visible
-        composeRule.onNodeWithText("LAN Drop").assertIsDisplayed()
+        // Compact 3-action intake bar stays clean while Transfer remains accessible in top bar
+        composeRule.onNodeWithText("Photos").assertIsDisplayed()
+        composeRule.onNodeWithText("PDFs").assertIsDisplayed()
+        composeRule.onNodeWithText("Scan").assertIsDisplayed()
+        composeRule.onNodeWithText("Transfer").assertIsDisplayed()
         composeRule.onNodeWithText("Squeeze 1 file", substring = true).performClick()
 
         composeRule.waitUntil(timeoutMillis = 30_000L) {
@@ -196,6 +210,95 @@ class SqueezeUiTest {
         composeRule.onNodeWithText("Compress").performClick()
         composeRule.waitUntil(timeoutMillis = 5_000L) {
             composeRule.onAllNodesWithText("Scan Pages").fetchSemanticsNodes().isNotEmpty()
+        }
+    }
+
+    @Test
+    fun screenOffTransferKeepsForegroundServiceWakeLockAndCompletesUpload() {
+        val uiAuto = InstrumentationRegistry.getInstrumentation().uiAutomation
+        composeRule.runOnUiThread {
+            composeRule.activity.viewModel.updatePrefs { cur ->
+                cur.copy(lanUseTls = true, transferDestination = TransferDestination.COMPRESS_QUEUE)
+            }
+            composeRule.activity.viewModel.startLanDropIfNeeded()
+        }
+        composeRule.waitUntil(timeoutMillis = 8_000L) {
+            composeRule.activity.viewModel.lanDropUrl != null
+        }
+        val qrUrl = composeRule.activity.viewModel.lanDropQrUrl ?: error("Missing QR URL")
+        val parsedUri = Uri.parse(qrUrl.replaceFirst("sqz://", "https://"))
+        val host = parsedUri.host ?: "127.0.0.1"
+        val port = parsedUri.port
+        val key = parsedUri.getQueryParameter("key").orEmpty()
+        val expectedFp = parsedUri.getQueryParameter("fp").orEmpty()
+        org.junit.Assert.assertTrue(port > 0 && key.isNotEmpty() && expectedFp.length == 64)
+
+        try {
+            // Wait briefly for ForegroundService onStartCommand to acquire PARTIAL_WAKE_LOCK & WifiLock
+            Thread.sleep(500)
+            val powerDump = ParcelFileDescriptor.AutoCloseInputStream(
+                uiAuto.executeShellCommand("dumpsys power"),
+            ).use { it.readBytes().decodeToString() }
+            org.junit.Assert.assertTrue(
+                "Expected squeeze:LanTransferWakeLock held while Transfer service active",
+                powerDump.contains("squeeze:LanTransferWakeLock"),
+            )
+
+            // Turn screen OFF (KEYCODE_POWER = 26 -> triggers Activity ON_STOP and Asleep/Dozing)
+            uiAuto.executeShellCommand("input keyevent 26").close()
+            Thread.sleep(900)
+
+            // Server stays alive through ON_STOP and accepts TLS upload cleanly while screen is OFF
+            org.junit.Assert.assertTrue(
+                "Transfer server must stay live after screen off",
+                composeRule.activity.viewModel.lanDropUrl != null,
+            )
+            val pinTm = object : javax.net.ssl.X509TrustManager {
+                override fun checkClientTrusted(c: Array<out java.security.cert.X509Certificate>?, a: String?) = Unit
+                override fun checkServerTrusted(c: Array<out java.security.cert.X509Certificate>?, a: String?) {
+                    val cert = c?.firstOrNull() ?: throw java.security.cert.CertificateException("No cert")
+                    val fp = java.security.MessageDigest.getInstance("SHA-256")
+                        .digest(cert.encoded)
+                        .joinToString("") { "%02x".format(java.util.Locale.US, it) }
+                    if (!fp.equals(expectedFp, ignoreCase = true)) {
+                        throw java.security.cert.CertificateException("Fingerprint mismatch")
+                    }
+                }
+                override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = emptyArray()
+            }
+            val sslCtx = javax.net.ssl.SSLContext.getInstance("TLS").apply {
+                init(null, arrayOf<javax.net.ssl.TrustManager>(pinTm), java.security.SecureRandom())
+            }
+            val pngBaos = java.io.ByteArrayOutputStream()
+            val bmp = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888)
+            try {
+                bmp.eraseColor(Color.WHITE)
+                bmp.compress(Bitmap.CompressFormat.PNG, 100, pngBaos)
+            } finally {
+                bmp.recycle()
+            }
+            val payload = pngBaos.toByteArray()
+            val conn = (java.net.URL("https://$host:$port/upload").openConnection() as javax.net.ssl.HttpsURLConnection).apply {
+                sslSocketFactory = sslCtx.socketFactory
+                hostnameVerifier = javax.net.ssl.HostnameVerifier { _, _ -> true }
+                requestMethod = "POST"
+                doOutput = true
+                setRequestProperty("X-Squeeze-Key", key)
+                setRequestProperty("X-File-Name", "screen_off_test.png")
+                setRequestProperty("Content-Type", "image/png")
+                setFixedLengthStreamingMode(payload.size)
+            }
+            conn.outputStream.use { it.write(payload) }
+            org.junit.Assert.assertEquals(200, conn.responseCode)
+            conn.disconnect()
+        } finally {
+            uiAuto.executeShellCommand("input keyevent 224").close()
+            uiAuto.executeShellCommand("wm dismiss-keyguard").close()
+            Thread.sleep(300)
+            composeRule.runOnUiThread {
+                composeRule.activity.viewModel.stopLanDrop()
+                composeRule.activity.viewModel.clearInputs()
+            }
         }
     }
 }

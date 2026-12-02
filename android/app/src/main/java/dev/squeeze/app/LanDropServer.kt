@@ -22,6 +22,7 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
+import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -74,11 +75,11 @@ class PinRateLimiter(
             records.entries.removeIf { (_, v) -> v.lockedUntilMs in 1..nowMs }
         }
         val prev = records[clientKey]
-        val baseCount = if (prev != null && prev.lockedUntilMs <= nowMs) {
-            if (prev.lockedUntilMs > 0L) 0 else prev.count
-        } else {
-            0
+        if (prev != null && prev.lockedUntilMs > nowMs) {
+            // Preserve active lockout window; never reset failure count while locked
+            return prev.lockedUntilMs - nowMs
         }
+        val baseCount = if (prev != null && prev.lockedUntilMs == 0L) prev.count else 0
         val nextCount = baseCount + 1
         return if (nextCount >= maxFailures) {
             val lockedUntil = nowMs + lockoutDurationMs
@@ -387,7 +388,26 @@ class LanDropServer(
                 clientKey = clientKey,
                 keepAlive = keepAlive,
             )
-            if (!keepLoop || !keepAlive) break
+            if (!keepLoop) {
+                // Flush the error response and briefly drain incoming request bytes before closing
+                // so clients (e.g. CLI) read HTTP 507/415/409 cleanly instead of hitting TCP RST / Broken pipe
+                runCatching { out.flush() }
+                runCatching {
+                    if (socket !is javax.net.ssl.SSLSocket) {
+                        socket.shutdownOutput()
+                    }
+                    socket.soTimeout = 150
+                    val drainBuf = ByteArray(8192)
+                    var drainedTotal = 0
+                    while (drainedTotal < 512 * 1024) {
+                        val n = input.read(drainBuf)
+                        if (n <= 0) break
+                        drainedTotal += n
+                    }
+                }
+                break
+            }
+            if (!keepAlive) break
         }
     }
 
@@ -401,14 +421,6 @@ class LanDropServer(
         clientKey: String,
         keepAlive: Boolean,
     ): Boolean {
-        val lockoutRemainingMs = rateLimiter.remainingLockoutMs(clientKey)
-        if (requiresAuth() && lockoutRemainingMs > 0L && path != "/") {
-            val cl = headers["content-length"]?.toLongOrNull() ?: 0L
-            if (cl in 1..4096) copyBoundedBytes(input, cl)
-            writeTooManyRequests(out, lockoutRemainingMs, closeConn = true)
-            return false
-        }
-
         val headerPin = headers["x-squeeze-pin"]
         val headerKey = headers["x-squeeze-key"]
         val bearerKey = headers["authorization"]
@@ -419,14 +431,23 @@ class LanDropServer(
         val queryKey = extractQueryParam(queryString, "key")
         val cookiePin = extractCookie(headers["cookie"], "squeeze_pin")
         val cookieKey = extractCookie(headers["cookie"], "squeeze_key")
-        val attemptedCredential = !headerPin.isNullOrBlank() ||
+        val explicitCredential = !headerPin.isNullOrBlank() ||
             !headerKey.isNullOrBlank() ||
             !bearerKey.isNullOrBlank() ||
             !queryPin.isNullOrBlank() ||
-            !queryKey.isNullOrBlank() ||
+            !queryKey.isNullOrBlank()
+        val attemptedCredential = explicitCredential ||
             !cookiePin.isNullOrBlank() ||
             !cookieKey.isNullOrBlank() ||
             (method == "POST" && path == "/auth")
+
+        val lockoutRemainingMs = rateLimiter.remainingLockoutMs(clientKey)
+        if (requiresAuth() && lockoutRemainingMs > 0L && (path != "/" || attemptedCredential)) {
+            val cl = headers["content-length"]?.toLongOrNull() ?: 0L
+            drainSmallBodyOrFalse(input, cl)
+            writeTooManyRequests(out, lockoutRemainingMs, closeConn = true)
+            return false
+        }
 
         val authorized = isAuthorizedRequest(
             pinEnabled = requiresAuth(),
@@ -444,10 +465,14 @@ class LanDropServer(
             } else {
                 val locked = rateLimiter.recordFailure(clientKey)
                 val cl = headers["content-length"]?.toLongOrNull() ?: 0L
-                if (cl in 1..4096) copyBoundedBytes(input, cl)
+                val drained = drainSmallBodyOrFalse(input, cl)
                 if (locked > 0L) {
                     writeTooManyRequests(out, locked, closeConn = true)
                     return false
+                }
+                if (explicitCredential || path != "/" || !drained) {
+                    writeTextError(out, 401, "Authorization required", closeConn = !drained || explicitCredential)
+                    return keepAlive && drained && !explicitCredential
                 }
             }
         }
@@ -634,6 +659,7 @@ class LanDropServer(
                 val rawRel = req.optString("relativePath", "")
                 val rawMime = req.optString("mimeType", "")
                 val expectedSha = req.optString("sha256", "")
+                val clientFileTag = req.optString("clientFileTag", "")
 
                 val (code, payload) = chunkManager.initOrResumeSession(
                     rawFileName = rawName,
@@ -642,6 +668,7 @@ class LanDropServer(
                     totalSize = totalSize,
                     requestedChunkSize = reqChunkSize,
                     expectedSha256 = expectedSha,
+                    clientFingerprint = clientFileTag,
                     destination = transferDestination,
                     customTreeUri = customFolderUri,
                 )
@@ -673,19 +700,29 @@ class LanDropServer(
                 val remainder = path.removePrefix("/api/v1/sessions/")
                 val parts = remainder.split('/')
                 if (parts.size != 3 || parts[1] != "chunks") {
-                    if (contentLength > 0L) return false
-                    writeTextError(out, 404, "Invalid chunk endpoint", closeConn = connClose)
-                    return keepAlive
+                    val drained = drainSmallBodyOrFalse(input, contentLength)
+                    writeTextError(out, 404, "Invalid chunk endpoint", closeConn = connClose || !drained)
+                    return keepAlive && drained
                 }
                 val sessionId = parts[0]
                 val chunkIndex = parts[2].toIntOrNull()
                 if (!authorized) {
-                    writeTextError(out, 401, "Authorization required", closeConn = true)
-                    return false
+                    val drained = drainSmallBodyOrFalse(input, contentLength)
+                    writeTextError(out, 401, "Authorization required", closeConn = connClose || !drained)
+                    return keepAlive && drained
                 }
                 if (chunkIndex == null || contentLength < 0L) {
+                    val drained = drainSmallBodyOrFalse(input, contentLength)
                     writeTextError(out, 400, "Invalid chunk index or Content-Length", closeConn = true)
                     return false
+                }
+                val sessionStatus = chunkManager.getSessionStatus(sessionId)
+                if (!sessionStatus.found || sessionStatus.state == CommitState.COMMITTED) {
+                    val drained = drainSmallBodyOrFalse(input, contentLength)
+                    val code = if (!sessionStatus.found) 404 else 409
+                    val msg = if (!sessionStatus.found) "Upload session not found" else "Upload session already committed"
+                    writeTextError(out, code, msg, closeConn = connClose || !drained)
+                    return keepAlive && drained
                 }
                 lastActivityMs = System.currentTimeMillis()
                 val writeRes = chunkManager.writeChunk(
@@ -714,6 +751,45 @@ class LanDropServer(
                 return keepAlive
             }
 
+            method == "GET" && path.startsWith("/api/v1/sessions/") -> {
+                if (!authorized) {
+                    writeTextError(out, 401, "Authorization required", closeConn = connClose)
+                    return keepAlive
+                }
+                val sessionId = path.removePrefix("/api/v1/sessions/").trim('/')
+                val st = chunkManager.getSessionStatus(sessionId)
+                if (!st.found) {
+                    writeTextError(out, 404, "Upload session not found", closeConn = connClose)
+                    return keepAlive
+                }
+                val root = JSONObject()
+                    .put("sessionId", sessionId)
+                    .put("state", st.state.name.lowercase(Locale.US))
+                    .put("totalChunks", st.totalChunks)
+                    .put("completedChunks", JSONArray(st.completedChunks))
+                st.commitResult?.let { cr ->
+                    cr.receivedEntry?.let { entry ->
+                        if (recentReceived.putIfAbsent(entry.id, entry) == null) {
+                            onTransferCompleted?.invoke(entry)
+                        }
+                    }
+                    root.put("ok", cr.ok)
+                    root.put("name", cr.receivedEntry?.name.orEmpty())
+                    root.put("relativePath", cr.receivedEntry?.relativePath.orEmpty())
+                    root.put("sizeBytes", cr.receivedEntry?.sizeBytes ?: 0L)
+                    root.put("sha256", cr.sha256Hex)
+                    root.put("destination", cr.receivedEntry?.destinationLabel.orEmpty())
+                    if (!cr.ok) root.put("error", cr.message)
+                }
+                val jsonBytes = root.toString().toByteArray(StandardCharsets.UTF_8)
+                val httpCode = if (st.state == CommitState.COMMITTING) 202 else 200
+                val reason = if (httpCode == 202) "Accepted" else "OK"
+                writeResponseHeaders(out, httpCode, reason, "application/json; charset=utf-8", jsonBytes.size.toLong(), closeConn = connClose)
+                out.write(jsonBytes)
+                out.flush()
+                return keepAlive
+            }
+
             method == "POST" && path.startsWith("/api/v1/sessions/") && path.endsWith("/commit") -> {
                 val len = headers["content-length"]?.toLongOrNull() ?: 0L
                 if (len in 1..4096) copyBoundedBytes(input, len)
@@ -727,11 +803,13 @@ class LanDropServer(
                 if (!commitRes.ok) {
                     val errJson = JSONObject()
                         .put("ok", false)
+                        .put("state", commitRes.state.name.lowercase(Locale.US))
                         .put("error", commitRes.message)
                         .put("missingChunks", JSONArray(commitRes.missingChunks))
                         .toString()
                         .toByteArray(StandardCharsets.UTF_8)
                     val reason = when (commitRes.statusCode) {
+                        202 -> "Accepted"
                         404 -> "Not Found"
                         409 -> "Conflict"
                         415 -> "Unsupported Media Type"
@@ -744,12 +822,14 @@ class LanDropServer(
                     return keepAlive
                 }
                 commitRes.receivedEntry?.let { entry ->
-                    recentReceived[entry.id] = entry
-                    onTransferCompleted?.invoke(entry)
+                    if (recentReceived.putIfAbsent(entry.id, entry) == null) {
+                        onTransferCompleted?.invoke(entry)
+                    }
                 }
                 lastActivityMs = System.currentTimeMillis()
                 val okBytes = JSONObject()
                     .put("ok", true)
+                    .put("state", "committed")
                     .put("name", commitRes.receivedEntry?.name.orEmpty())
                     .put("relativePath", commitRes.receivedEntry?.relativePath.orEmpty())
                     .put("sizeBytes", commitRes.receivedEntry?.sizeBytes ?: 0L)
@@ -871,6 +951,7 @@ class LanDropServer(
             method == "POST" && path == "/upload" -> {
                 val contentLength = headers["content-length"]?.toLongOrNull() ?: -1L
                 if (!authorized) {
+                    drainSmallBodyOrFalse(input, contentLength)
                     writeTextError(out, 401, "Authorization required", closeConn = true)
                     return false
                 }
@@ -880,6 +961,7 @@ class LanDropServer(
                     return false
                 }
                 if (!TransferStorage.hasSufficientStorage(context, transferDestination, contentLength)) {
+                    drainSmallBodyOrFalse(input, contentLength)
                     writeTextError(out, 507, "Not enough free storage space", closeConn = true)
                     return false
                 }
@@ -1036,7 +1118,7 @@ class LanDropServer(
             }
             val extra = mutableListOf(
                 "Accept-Ranges: bytes",
-                "Content-Disposition: attachment; filename=\"$safeName\"",
+                buildContentDispositionHeader(safeName),
             )
             if (!entry.sha256.isNullOrBlank()) {
                 extra.add("X-File-Sha256: ${entry.sha256}")
@@ -1163,14 +1245,27 @@ class LanDropServer(
         return if (off == length) out else out.copyOf(off)
     }
 
+    private fun drainSmallBodyOrFalse(input: InputStream, contentLength: Long, maxDrain: Long = 262_144L): Boolean {
+        if (contentLength <= 0L) return true
+        if (contentLength > maxDrain) return false
+        copyBoundedBytes(input, contentLength)
+        return true
+    }
+
     private fun copyBoundedBytes(input: InputStream, length: Long) {
-        val buf = ByteArray(512)
+        val buf = ByteArray(8192)
         var rem = length
         while (rem > 0) {
             val n = input.read(buf, 0, minOf(buf.size.toLong(), rem).toInt())
             if (n <= 0) break
             rem -= n
         }
+    }
+
+    private fun buildContentDispositionHeader(safeName: String): String {
+        val asciiFallback = safeName.replace(Regex("[^A-Za-z0-9._ -]"), "_").ifBlank { "download" }
+        val encodedUtf8 = URLEncoder.encode(safeName, StandardCharsets.UTF_8.name()).replace("+", "%20")
+        return "Content-Disposition: attachment; filename=\"$asciiFallback\"; filename*=UTF-8''$encodedUtf8"
     }
 
     private fun writeFileResponse(
@@ -1189,7 +1284,7 @@ class LanDropServer(
             contentLength = file.length(),
             extraHeaders = listOf(
                 "Accept-Ranges: bytes",
-                "Content-Disposition: attachment; filename=\"$safeName\"",
+                buildContentDispositionHeader(safeName),
             ),
             closeConn = closeConn,
         )
@@ -1566,7 +1661,64 @@ function sendSingleXhr(file, idx, total) {
   });
 }
 
+function sha256HexSync(bytes) {
+  const K = [
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+  ];
+  const H = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+  const len = bytes.length, bitLen = len * 8;
+  const padLen = ((len + 9 + 63) >> 6) << 6;
+  const buf = new Uint8Array(padLen);
+  buf.set(bytes);
+  buf[len] = 0x80;
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(padLen - 8, Math.floor(bitLen / 0x100000000), false);
+  dv.setUint32(padLen - 4, bitLen >>> 0, false);
+  const w = new Uint32Array(64);
+  const rotr = (n, x) => (x >>> n) | (x << (32 - n));
+  for (let i = 0; i < padLen; i += 64) {
+    for (let t = 0; t < 16; t++) w[t] = dv.getUint32(i + t * 4, false);
+    for (let t = 16; t < 64; t++) {
+      const s0 = rotr(7, w[t-15]) ^ rotr(18, w[t-15]) ^ (w[t-15] >>> 3);
+      const s1 = rotr(17, w[t-2]) ^ rotr(19, w[t-2]) ^ (w[t-2] >>> 10);
+      w[t] = (w[t-16] + s0 + w[t-7] + s1) >>> 0;
+    }
+    let [a,b,c,d,e,f,g,h] = H;
+    for (let t = 0; t < 64; t++) {
+      const S1 = rotr(6,e) ^ rotr(11,e) ^ rotr(25,e);
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + K[t] + w[t]) >>> 0;
+      const S0 = rotr(2,a) ^ rotr(13,a) ^ rotr(22,a);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    H[0]=(H[0]+a)>>>0; H[1]=(H[1]+b)>>>0; H[2]=(H[2]+c)>>>0; H[3]=(H[3]+d)>>>0;
+    H[4]=(H[4]+e)>>>0; H[5]=(H[5]+f)>>>0; H[6]=(H[6]+g)>>>0; H[7]=(H[7]+h)>>>0;
+  }
+  return H.map(v => v.toString(16).padStart(8, '0')).join('');
+}
+
+async function computeBrowserFileTag(file) {
+  const sample = 65536;
+  const head = new Uint8Array(await file.slice(0, Math.min(sample, file.size)).arrayBuffer());
+  const tailStart = Math.max(0, file.size - sample);
+  const tail = file.size > sample ? new Uint8Array(await file.slice(tailStart, file.size).arrayBuffer()) : new Uint8Array(0);
+  const combined = new Uint8Array(head.length + tail.length);
+  combined.set(head, 0);
+  combined.set(tail, head.length);
+  return String(file.lastModified || 0) + ':' + sha256HexSync(combined);
+}
+
 async function sendChunkedParallel(file, idx, total) {
+  const clientFileTag = await computeBrowserFileTag(file);
   const initRes = await fetch('/api/v1/sessions', {
     method: 'POST',
     credentials: 'same-origin',
@@ -1576,6 +1728,7 @@ async function sendChunkedParallel(file, idx, total) {
       mimeType: file.type || 'application/octet-stream',
       totalSize: file.size,
       chunkSize: CHUNK_SIZE,
+      clientFileTag: clientFileTag,
     }),
   });
   if (!initRes.ok) throw new Error((await initRes.text()) || ('HTTP ' + initRes.status));
@@ -1619,10 +1772,15 @@ async function sendChunkedParallel(file, idx, total) {
   await Promise.all(workers);
   if (uploadAborted) throw new Error('Cancelled');
 
-  const commitRes = await fetch('/api/v1/sessions/' + sess.sessionId + '/commit', {
+  statusEl.textContent = 'Verifying ' + file.name + ' on phone...';
+  let commitRes = await fetch('/api/v1/sessions/' + sess.sessionId + '/commit', {
     method: 'POST',
     credentials: 'same-origin',
   });
+  while (commitRes.status === 202 && !uploadAborted) {
+    await new Promise(r => setTimeout(r, 1200));
+    commitRes = await fetch('/api/v1/sessions/' + sess.sessionId, { credentials: 'same-origin' });
+  }
   if (!commitRes.ok) throw new Error((await commitRes.text()) || 'Commit failed');
 }
 

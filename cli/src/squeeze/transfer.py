@@ -11,7 +11,8 @@ import hmac
 import http.client
 import json
 import mimetypes
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
+import select
 import socket
 import ssl
 import struct
@@ -389,29 +390,38 @@ class TransferClient:
         self.timeout = timeout
         self._tls_local = threading.local()
 
-    def _new_conn(self) -> http.client.HTTPConnection:
+    def _new_conn(self, timeout: float | None = None) -> http.client.HTTPConnection:
+        req_timeout = self.timeout if timeout is None else timeout
         if self.target.use_tls:
             conn: http.client.HTTPConnection = PinnedHTTPSConnection(
                 host=self.target.host,
                 port=self.target.port,
                 expected_fingerprint_sha256=self.target.fingerprint_sha256,
                 allow_unpinned=self.allow_unpinned,
-                timeout=self.timeout,
+                timeout=req_timeout,
             )
         else:
             conn = http.client.HTTPConnection(
                 host=self.target.host,
                 port=self.target.port,
-                timeout=self.timeout,
+                timeout=req_timeout,
             )
         conn.connect()
         return conn
 
-    def _get_conn(self) -> http.client.HTTPConnection:
+    def _get_conn(self, timeout: float | None = None) -> http.client.HTTPConnection:
         conn = getattr(self._tls_local, "conn", None)
         if conn is None or conn.sock is None:
-            conn = self._new_conn()
+            conn = self._new_conn(timeout=timeout)
             self._tls_local.conn = conn
+        elif timeout is not None:
+            conn.timeout = timeout
+            try:
+                conn.sock.settimeout(timeout)
+            except OSError:
+                self._reset_conn()
+                conn = self._new_conn(timeout=timeout)
+                self._tls_local.conn = conn
         return conn
 
     def _reset_conn(self) -> None:
@@ -431,6 +441,45 @@ class TransferClient:
             headers["X-Squeeze-Pin"] = self.target.pin
         return headers
 
+    def _try_read_early_response(
+        self,
+        conn: http.client.HTTPConnection | None,
+    ) -> tuple[int, dict[str, str], bytes] | None:
+        """Read any server HTTP error already queued on the socket after a send failure."""
+        if conn is None or conn.sock is None:
+            return None
+        try:
+            conn.sock.settimeout(2.0)
+            resp = conn.getresponse()
+            data = resp.read()
+            headers = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, headers, data
+        except Exception:
+            return None
+
+    def _raise_for_http_error(self, status: int, data: bytes, context: str) -> None:
+        detail = data.decode("utf-8", errors="replace").strip()
+        if status == 401:
+            raise TransferAuthError(detail or "Unauthorized")
+        if status == 429:
+            raise TransferAuthError(detail or "Rate limited (429)")
+        if status >= 400:
+            raise TransferError(f"{context} (HTTP {status}): {detail or 'rejected by server'}")
+
+    def _has_early_response(self, conn: http.client.HTTPConnection, timeout: float = 0.0) -> bool:
+        """Check whether the server has already sent an early HTTP error before request upload completes."""
+        sock = conn.sock
+        if sock is None:
+            return False
+        try:
+            pending_fn = getattr(sock, "pending", None)
+            if callable(pending_fn) and pending_fn() > 0:
+                return True
+            readable, _, _ = select.select([sock], [], [], timeout)
+            return bool(readable)
+        except Exception:
+            return False
+
     def request(
         self,
         method: str,
@@ -438,6 +487,7 @@ class TransferClient:
         body: bytes | None = None,
         headers: dict[str, str] | None = None,
         retries: int = 3,
+        timeout: float | None = None,
     ) -> tuple[int, dict[str, str], bytes]:
         last_exc: Exception | None = None
         req_headers = self._auth_headers()
@@ -446,26 +496,52 @@ class TransferClient:
         if body is not None:
             req_headers.setdefault("Content-Length", str(len(body)))
 
-        for attempt in range(retries):
+        write_slice_sz = 65_536
+        for attempt in range(max(1, retries)):
+            conn: http.client.HTTPConnection | None = None
             try:
-                conn = self._get_conn()
-                conn.request(method, path, body=body, headers=req_headers)
+                conn = self._get_conn(timeout=timeout)
+                conn.putrequest(method, path)
+                for k, v in req_headers.items():
+                    conn.putheader(k, v)
+                conn.endheaders()
+                if body:
+                    view = memoryview(body)
+                    for slice_idx, offset in enumerate(range(0, len(view), write_slice_sz)):
+                        poll_t = 0.001 if (slice_idx == 0 and len(view) > write_slice_sz) else 0.0
+                        if self._has_early_response(conn, timeout=poll_t):
+                            break
+                        conn.send(view[offset:offset + write_slice_sz])
                 resp = conn.getresponse()
                 data = resp.read()
                 resp_headers = {k.lower(): v for k, v in resp.getheaders()}
                 status = resp.status
                 if resp_headers.get("connection", "").lower() == "close":
                     self._reset_conn()
+                elif timeout is not None and conn.sock is not None:
+                    conn.timeout = self.timeout
+                    try:
+                        conn.sock.settimeout(self.timeout)
+                    except OSError:
+                        self._reset_conn()
                 if status == 401:
                     raise TransferAuthError(data.decode("utf-8", errors="replace") or "Unauthorized")
                 if status == 429:
                     raise TransferAuthError(data.decode("utf-8", errors="replace") or "Rate limited (429)")
+                if status in (404, 409, 415, 422, 507) and body and len(body) > write_slice_sz:
+                    # Early server rejection on large payload/chunk: surface immediately without retry
+                    return status, resp_headers, data
                 return status, resp_headers, data
-            except (TLSPinningError, TransferAuthError):
+            except (TLSPinningError, TransferAuthError, TransferError):
                 self._reset_conn()
                 raise
             except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
+                early = self._try_read_early_response(conn)
                 self._reset_conn()
+                if early is not None:
+                    e_status, e_hdrs, e_data = early
+                    self._raise_for_http_error(e_status, e_data, f"Request {method} {path} rejected")
+                    return e_status, e_hdrs, e_data
                 last_exc = exc
                 if attempt + 1 < retries:
                     time.sleep(0.35 * (attempt + 1))
@@ -476,10 +552,20 @@ class TransferClient:
         method: str,
         path: str,
         payload: dict | None = None,
+        *,
+        retries: int = 3,
+        timeout: float | None = None,
     ) -> tuple[int, dict]:
         raw_body = json.dumps(payload).encode("utf-8") if payload is not None else None
         headers = {"Content-Type": "application/json"} if raw_body is not None else None
-        status, _hdrs, data = self.request(method, path, body=raw_body, headers=headers)
+        status, _hdrs, data = self.request(
+            method,
+            path,
+            body=raw_body,
+            headers=headers,
+            retries=retries,
+            timeout=timeout,
+        )
         decoded = json.loads(data.decode("utf-8")) if data else {}
         return status, decoded
 
@@ -496,7 +582,9 @@ class TransferClient:
             "X-Relative-Path": urllib.parse.quote(spec.relative_path, safe="/"),
             "X-Sha256": file_sha256,
         }
+        stream_slice_sz = 65_536
         for attempt in range(3):
+            conn: http.client.HTTPConnection | None = None
             try:
                 conn = self._get_conn()
                 conn.putrequest("POST", "/upload")
@@ -504,10 +592,14 @@ class TransferClient:
                     conn.putheader(k, v)
                 conn.endheaders()
                 with spec.path.open("rb") as fh:
+                    first = True
                     while True:
-                        buf = fh.read(IO_BUFFER_SIZE)
+                        buf = fh.read(stream_slice_sz)
                         if not buf:
                             break
+                        if self._has_early_response(conn, timeout=0.001 if first else 0.0):
+                            break
+                        first = False
                         conn.send(buf)
                 resp = conn.getresponse()
                 data = resp.read()
@@ -524,7 +616,12 @@ class TransferClient:
             except (TLSPinningError, TransferAuthError, TransferError):
                 raise
             except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
+                early = self._try_read_early_response(conn)
                 self._reset_conn()
+                if early is not None:
+                    e_status, _e_hdrs, e_data = early
+                    self._raise_for_http_error(e_status, e_data, f"Upload failed for {spec.file_name}")
+                    return json.loads(e_data.decode("utf-8")) if e_data else {}
                 if attempt + 1 >= 3:
                     raise TransferError(f"Stream upload failed for {spec.file_name}: {exc}") from exc
                 time.sleep(0.35 * (attempt + 1))
@@ -800,13 +897,12 @@ def send_files(
                 for fut in as_completed(chunk_futs):
                     fut.result()
 
-        c_status, commit_resp = client.request_json(
-            "POST",
-            f"/api/v1/sessions/{session_id}/commit",
-            {},
+        commit_resp = _commit_and_wait(
+            client,
+            session_id=session_id,
+            spec=spec,
+            quiet=quiet,
         )
-        if c_status != 200 or not commit_resp.get("ok"):
-            raise TransferError(f"Commit verification failed for {spec.file_name}: {commit_resp}")
         results.append(commit_resp)
 
     _clear_progress_line(quiet)
@@ -827,6 +923,119 @@ def send_files(
                 print(f"Could not trigger remote squeeze ({sq_status}): {sq_body}", file=sys.stderr)
 
     return results
+
+
+def format_short_fingerprint(fp_hex: str | None) -> str:
+    """Format a hex SHA-256 certificate digest identically to the Android Transfer dialog."""
+    clean = (fp_hex or "").strip().lower().replace(":", "")
+    if not clean:
+        return "(none)"
+    return ":".join(clean[i:i + 2].upper() for i in range(0, min(16, len(clean)), 2))
+
+
+def resolve_safe_pull_dest(out_dir: Path, raw_name: str, raw_relative_path: str | None) -> Path:
+    """Resolve a remote file destination strictly inside out_dir, rejecting roots, drives, and traversal."""
+    out_root = out_dir.resolve()
+
+    def _validate_rel_segments(raw_val: str) -> list[str]:
+        normalized = raw_val.strip()
+        if not normalized:
+            return []
+        if "\x00" in normalized:
+            raise TransferError(f"Unsafe null byte in remote path: {raw_val!r}")
+        if normalized.startswith(("/", "\\", "~")):
+            raise TransferError(f"Refusing rooted remote path outside output folder: {raw_val!r}")
+        win_path = PureWindowsPath(normalized)
+        posix_path = PurePosixPath(normalized)
+        if win_path.drive or win_path.root or posix_path.is_absolute():
+            raise TransferError(f"Refusing absolute or drive-letter remote path: {raw_val!r}")
+        first_seg = normalized.replace("\\", "/").split("/", 1)[0]
+        if ":" in first_seg:
+            raise TransferError(f"Refusing drive-prefixed remote path: {raw_val!r}")
+        raw_parts = [p for p in normalized.replace("\\", "/").split("/") if p != ""]
+        for seg in raw_parts:
+            if seg in (".", "..") or "\x00" in seg:
+                raise TransferError(f"Refusing path traversal segment {seg!r} in {raw_val!r}")
+        return raw_parts
+
+    name_clean = (raw_name or "").strip()
+    if not name_clean:
+        name_clean = "download"
+    else:
+        name_parts = _validate_rel_segments(name_clean)
+        if len(name_parts) != 1:
+            raise TransferError(f"Refusing multi-segment file name: {raw_name!r}")
+        name_clean = name_parts[0]
+        if PureWindowsPath(name_clean).drive or PureWindowsPath(name_clean).root:
+            raise TransferError(f"Refusing unsafe file name: {raw_name!r}")
+
+    rel_parts = _validate_rel_segments(raw_relative_path or "")
+    rel_dirs = rel_parts[:-1] if len(rel_parts) > 1 else []
+    dest = out_root.joinpath(*rel_dirs, name_clean).resolve()
+    if dest == out_root or not dest.is_relative_to(out_root):
+        raise TransferError(f"Refusing path escaping output directory: {dest}")
+    return dest
+
+
+def _commit_and_wait(
+    client: TransferClient,
+    *,
+    session_id: str,
+    spec: SendFileSpec,
+    quiet: bool,
+    poll_interval: float = 1.2,
+) -> dict:
+    """Commit a chunked upload session with size-scaled timeout and async 202/409 status polling."""
+    commit_timeout = max(120.0, 60.0 + (spec.size_bytes / (20 * 1024 * 1024)))
+    deadline = time.monotonic() + commit_timeout
+
+    def _is_in_progress(status_code: int, payload: dict) -> bool:
+        if status_code == 202:
+            return True
+        if status_code == 409:
+            state = str(payload.get("state", "")).lower()
+            err = str(payload.get("error", "")).lower()
+            return state == "committing" or "in progress" in err or "committing" in err
+        return str(payload.get("state", "")).lower() == "committing"
+
+    try:
+        c_status, commit_resp = client.request_json(
+            "POST",
+            f"/api/v1/sessions/{session_id}/commit",
+            {},
+            retries=1,
+            timeout=commit_timeout,
+        )
+    except TransferError as exc:
+        # Large files may still be hashing on slow phone storage if read timed out; poll status before failing
+        if "timed out" not in str(exc).lower() and "timeout" not in str(exc).lower():
+            raise
+        c_status, commit_resp = 202, {"state": "committing"}
+
+    if c_status == 200 and commit_resp.get("ok"):
+        return commit_resp
+
+    if not _is_in_progress(c_status, commit_resp):
+        raise TransferError(f"Commit verification failed for {spec.file_name}: {commit_resp}")
+
+    while time.monotonic() < deadline:
+        _print_progress_line(f"Verifying {spec.file_name} on phone...", quiet=quiet)
+        time.sleep(min(poll_interval, max(0.05, deadline - time.monotonic())))
+        s_status, status_resp = client.request_json(
+            "GET",
+            f"/api/v1/sessions/{session_id}",
+            retries=3,
+            timeout=30.0,
+        )
+        state = str(status_resp.get("state", "")).lower()
+        if s_status == 200 and (status_resp.get("ok") or state == "committed"):
+            return status_resp
+        if state == "failed":
+            raise TransferError(f"Commit verification failed for {spec.file_name}: {status_resp}")
+        if s_status not in (200, 202) and state not in ("committing", "uploading"):
+            raise TransferError(f"Commit status check failed for {spec.file_name}: {status_resp}")
+
+    raise TransferError(f"Commit verification timed out after {int(commit_timeout)}s for {spec.file_name}")
 
 
 def pull_files(
@@ -875,10 +1084,8 @@ def pull_files(
 
     def _pull_one(item: dict) -> Path | None:
         nonlocal done_bytes
-        name = Path(item["name"]).name or "download"
-        rel = item.get("relativePath") or ""
-        safe_rel_parts = [p for p in Path(rel).parts if p not in ("", ".", "..")][:-1]
-        dest_path = out_dir.joinpath(*safe_rel_parts, name) if safe_rel_parts else (out_dir / name)
+        dest_path = resolve_safe_pull_dest(out_dir, item.get("name", ""), item.get("relativePath"))
+        name = dest_path.name
         if dest_path.exists() and not force:
             if dest_path.stat().st_size == int(item["sizeBytes"]):
                 if not quiet:
@@ -940,25 +1147,87 @@ def _resolve_target(args: argparse.Namespace, explicit_url: str | None) -> Pairi
 
     if use_mdns:
         endpoints = discover_mdns_phones()
-        if endpoints:
-            expected_fp = args.fp or (parsed_explicit.fingerprint_sha256 if parsed_explicit else None)
-            matching = (
-                [ep for ep in endpoints if ep.fingerprint_sha256 == expected_fp]
-                if expected_fp
-                else endpoints
+        expected_fp = args.fp or (parsed_explicit.fingerprint_sha256 if parsed_explicit else None)
+        if expected_fp:
+            expected_fp = expected_fp.strip().lower()
+        effective_key = args.key or (parsed_explicit.key if parsed_explicit else None)
+        effective_pin = args.pin or (parsed_explicit.pin if parsed_explicit else None)
+
+        if (effective_key or effective_pin) and not expected_fp:
+            raise TransferAuthError(
+                "Refusing to send --key or --pin to an unverified mDNS-discovered fingerprint. "
+                "Pass the QR pairing URL (with ?fp=...) or --fp <sha256>."
             )
-            if expected_fp and not matching and parsed_explicit is not None:
-                return parsed_explicit
-            chosen = matching[0] if matching else endpoints[0]
-            fp = expected_fp or chosen.fingerprint_sha256
+
+        if endpoints:
+            if expected_fp:
+                matching = [ep for ep in endpoints if ep.fingerprint_sha256 == expected_fp]
+                if not matching:
+                    if parsed_explicit is not None:
+                        return parsed_explicit
+                    raise TLSPinningError(
+                        "No mDNS device matched expected certificate fingerprint "
+                        f"{format_short_fingerprint(expected_fp)}."
+                    )
+                chosen = matching[0]
+                return PairingTarget(
+                    host=chosen.host,
+                    port=chosen.port,
+                    use_tls=False if args.http else chosen.use_tls,
+                    key=effective_key,
+                    pin=effective_pin,
+                    fingerprint_sha256=expected_fp,
+                )
+
+            # Unpinned mDNS discovery: never auto-trust first responder; ask user when multiple or confirm identity
+            candidates = endpoints
+            chosen: MdnsEndpoint
+            if len(candidates) > 1:
+                if not sys.stdin.isatty():
+                    summary = ", ".join(
+                        f"{ep.service_name} ({ep.host}:{ep.port}, {format_short_fingerprint(ep.fingerprint_sha256)})"
+                        for ep in candidates
+                    )
+                    raise TLSPinningError(
+                        f"Multiple Squeeze devices found via mDNS: {summary}. Pass the QR pairing URL or --fp <sha256>."
+                    )
+                print("Multiple Squeeze devices found on LAN:")
+                for idx, ep in enumerate(candidates, start=1):
+                    fp_label = format_short_fingerprint(ep.fingerprint_sha256) if ep.use_tls else "HTTP (unencrypted)"
+                    print(f"  [{idx}] {ep.service_name} ({ep.host}:{ep.port}) — TLS SHA-256: {fp_label}")
+                while True:
+                    raw_pick = input(f"Select device [1-{len(candidates)}] (or q to cancel): ").strip().lower()
+                    if raw_pick in ("q", "quit", ""):
+                        raise TLSPinningError("Device selection cancelled.")
+                    if raw_pick.isdigit() and 1 <= int(raw_pick) <= len(candidates):
+                        chosen = candidates[int(raw_pick) - 1]
+                        break
+                    print(f"Please enter a number from 1 to {len(candidates)} or 'q'.")
+            else:
+                chosen = candidates[0]
+
+            if not getattr(args, "trust_lan", False):
+                fp_label = format_short_fingerprint(chosen.fingerprint_sha256) if chosen.use_tls else "HTTP (no TLS)"
+                if not sys.stdin.isatty():
+                    raise TLSPinningError(
+                        f"Discovered unverified mDNS device {chosen.service_name} ({chosen.host}:{chosen.port}, "
+                        f"TLS SHA-256: {fp_label}). Pass the QR pairing URL, --fp <sha256>, or run interactively to confirm."
+                    )
+                print(f"Discovered device: {chosen.service_name} ({chosen.host}:{chosen.port})")
+                print(f"TLS SHA-256:       {fp_label}")
+                confirm = input("Connect to this device? [y/N]: ").strip().lower()
+                if confirm not in ("y", "yes"):
+                    raise TLSPinningError("Connection aborted: mDNS device not confirmed.")
+
             return PairingTarget(
                 host=chosen.host,
                 port=chosen.port,
                 use_tls=False if args.http else chosen.use_tls,
-                key=args.key or (parsed_explicit.key if parsed_explicit else None),
-                pin=args.pin or (parsed_explicit.pin if parsed_explicit else None),
-                fingerprint_sha256=fp,
+                key=None,
+                pin=None,
+                fingerprint_sha256=chosen.fingerprint_sha256,
             )
+
         if parsed_explicit is not None:
             return parsed_explicit
         raise TransferError(

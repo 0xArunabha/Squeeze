@@ -37,10 +37,27 @@ data class ChunkWriteResult(
     val totalChunks: Int = 0,
 )
 
+enum class CommitState {
+    IDLE,
+    COMMITTING,
+    COMMITTED,
+    FAILED,
+}
+
+data class SessionStatusResult(
+    val found: Boolean,
+    val sessionId: String,
+    val state: CommitState,
+    val totalChunks: Int = 0,
+    val completedChunks: List<Int> = emptyList(),
+    val commitResult: SessionCommitResult? = null,
+)
+
 data class SessionCommitResult(
     val ok: Boolean,
     val statusCode: Int,
     val message: String,
+    val state: CommitState = if (ok) CommitState.COMMITTED else CommitState.FAILED,
     val missingChunks: List<Int> = emptyList(),
     val receivedEntry: ReceivedTransferEntry? = null,
     val sha256Hex: String = "",
@@ -83,6 +100,8 @@ class ChunkedTransferManager(
         val createdAtMs: Long,
         @Volatile var updatedAtMs: Long,
         @Volatile var committed: Boolean = false,
+        @Volatile var commitState: CommitState = CommitState.IDLE,
+        @Volatile var cachedCommitResult: SessionCommitResult? = null,
         val ioLock: Any = Any(),
         val channelLock: Any = Any(),
     ) {
@@ -92,9 +111,15 @@ class ChunkedTransferManager(
         val finalized = AtomicBoolean(false)
     }
 
+    private data class CompletedCommitCache(
+        val result: SessionCommitResult,
+        val completedAtMs: Long,
+    )
+
     private val sessionsDir = File(context.filesDir, "transfer_sessions").apply { mkdirs() }
     private val cachePartsDir = File(context.cacheDir, "lan_parts").apply { mkdirs() }
     private val sessions = ConcurrentHashMap<String, ActiveSession>()
+    private val completedCommits = ConcurrentHashMap<String, CompletedCommitCache>()
     private val openRwHandles = ConcurrentHashMap<String, Pair<android.os.ParcelFileDescriptor?, FileChannel>>()
     private val sessionCreateLock = Any()
 
@@ -104,6 +129,7 @@ class ChunkedTransferManager(
 
     fun pruneExpired(maxAgeMs: Long = DEFAULT_SESSION_TTL_MS) {
         val now = System.currentTimeMillis()
+        completedCommits.entries.removeIf { (_, v) -> now - v.completedAtMs > COMPLETED_CACHE_TTL_MS }
         sessions.values.toList().forEach { session ->
             if (!session.committed && now - session.updatedAtMs > maxAgeMs) {
                 abandonSession(session.sessionId)
@@ -125,6 +151,7 @@ class ChunkedTransferManager(
         totalSize: Long,
         requestedChunkSize: Int?,
         expectedSha256: String?,
+        clientFingerprint: String? = null,
         destination: TransferDestination,
         customTreeUri: Uri?,
     ): Pair<Int, Any> {
@@ -143,6 +170,8 @@ class ChunkedTransferManager(
         if (normalizedSha.isNotEmpty() && !normalizedSha.matches(Regex("[0-9a-f]{64}"))) {
             return 400 to "sha256 must be 64 lowercase hex characters"
         }
+        val normClientFp = clientFingerprint.orEmpty().trim().take(160)
+        val hasContentIdentity = normalizedSha.isNotEmpty() || normClientFp.isNotEmpty()
 
         val chunkSize = (requestedChunkSize ?: DEFAULT_CHUNK_SIZE).coerceIn(MIN_CHUNK_SIZE, MAX_CHUNK_SIZE)
         val totalChunksLong = (totalSize + chunkSize - 1L) / chunkSize
@@ -152,12 +181,20 @@ class ChunkedTransferManager(
         val totalChunks = totalChunksLong.toInt()
 
         val treeStr = customTreeUri?.toString().orEmpty()
-        val fingerprint = "$cleanName|$cleanRel|$totalSize|$chunkSize|$normalizedSha|${effectiveDest.name}|$treeStr"
+        val fingerprint = if (hasContentIdentity) {
+            "$cleanName|$cleanRel|$totalSize|$chunkSize|$normalizedSha|$normClientFp|${effectiveDest.name}|$treeStr"
+        } else {
+            "noresume_${UUID.randomUUID()}"
+        }
 
         synchronized(sessionCreateLock) {
-            // Attempt exact resume match on unfinished session
-            val existing = sessions.values.firstOrNull { s ->
-                !s.committed && s.fingerprint == fingerprint && verifyBackingTargetExists(s)
+            // Only attempt resume when caller supplied a content/file fingerprint so different files never mix
+            val existing = if (hasContentIdentity) {
+                sessions.values.firstOrNull { s ->
+                    !s.committed && s.fingerprint == fingerprint && verifyBackingTargetExists(s)
+                }
+            } else {
+                null
             }
             if (existing != null) {
                 existing.updatedAtMs = System.currentTimeMillis()
@@ -311,14 +348,42 @@ class ChunkedTransferManager(
         )
     }
 
+    fun getSessionStatus(sessionId: String): SessionStatusResult {
+        completedCommits[sessionId]?.let { cached ->
+            return SessionStatusResult(
+                found = true,
+                sessionId = sessionId,
+                state = CommitState.COMMITTED,
+                commitResult = cached.result,
+            )
+        }
+        val session = sessions[sessionId]
+            ?: return SessionStatusResult(found = false, sessionId = sessionId, state = CommitState.FAILED)
+        val completed = synchronized(session.ioLock) {
+            session.receivedBits.indices.filter { session.receivedBits[it] }
+        }
+        return SessionStatusResult(
+            found = true,
+            sessionId = sessionId,
+            state = session.commitState,
+            totalChunks = session.totalChunks,
+            completedChunks = completed,
+            commitResult = session.cachedCommitResult,
+        )
+    }
+
     fun commitSession(
         sessionId: String,
         onQueueFileReady: (File, String, String) -> Boolean,
     ): SessionCommitResult {
+        completedCommits[sessionId]?.let { cached ->
+            return cached.result
+        }
         val session = sessions[sessionId]
             ?: return SessionCommitResult(false, 404, "Upload session not found")
         if (session.committed) {
-            return SessionCommitResult(true, 200, "Already committed", sha256Hex = session.expectedSha256)
+            return session.cachedCommitResult
+                ?: SessionCommitResult(true, 200, "Already committed", sha256Hex = session.expectedSha256)
         }
 
         val missing = synchronized(session.ioLock) {
@@ -329,14 +394,21 @@ class ChunkedTransferManager(
                 ok = false,
                 statusCode = 409,
                 message = "${missing.size} chunk(s) still missing",
+                state = CommitState.IDLE,
                 missingChunks = missing,
             )
         }
 
         if (!session.finalized.compareAndSet(false, true)) {
-            return SessionCommitResult(false, 409, "Commit already in progress")
+            return SessionCommitResult(
+                ok = false,
+                statusCode = 202,
+                message = "Commit verification in progress",
+                state = CommitState.COMMITTING,
+            )
         }
 
+        session.commitState = CommitState.COMMITTING
         try {
             closeWriteChannel(sessionId, forceSync = true)
 
@@ -346,31 +418,47 @@ class ChunkedTransferManager(
             if (session.expectedSha256.isNotEmpty() &&
                 !actualSha.equals(session.expectedSha256, ignoreCase = true)
             ) {
+                session.commitState = CommitState.FAILED
                 return SessionCommitResult(
                     ok = false,
                     statusCode = 422,
                     message = "SHA-256 verification failed",
+                    state = CommitState.FAILED,
                     sha256Hex = actualSha,
                 )
             }
 
             val finalizedEntry = finalizeBackingTarget(session, actualSha, onQueueFileReady)
-                ?: return SessionCommitResult(false, 415, "Unsupported or unreadable file (${session.fileName})")
+                ?: run {
+                    session.commitState = CommitState.FAILED
+                    return SessionCommitResult(
+                        false,
+                        415,
+                        "Unsupported or unreadable file (${session.fileName})",
+                        state = CommitState.FAILED,
+                    )
+                }
 
-            session.committed = true
-            session.updatedAtMs = System.currentTimeMillis()
-            deleteMetadata(sessionId)
-            sessions.remove(sessionId)
-
-            return SessionCommitResult(
+            val okRes = SessionCommitResult(
                 ok = true,
                 statusCode = 200,
                 message = "Committed ${session.fileName}",
+                state = CommitState.COMMITTED,
                 receivedEntry = finalizedEntry,
                 sha256Hex = actualSha,
             )
+            session.committed = true
+            session.commitState = CommitState.COMMITTED
+            session.cachedCommitResult = okRes
+            session.updatedAtMs = System.currentTimeMillis()
+            completedCommits[sessionId] = CompletedCommitCache(okRes, session.updatedAtMs)
+            deleteMetadata(sessionId)
+            sessions.remove(sessionId)
+
+            return okRes
         } finally {
             if (!session.committed) {
+                session.commitState = CommitState.IDLE
                 session.finalized.set(false)
             }
         }
@@ -769,5 +857,6 @@ class ChunkedTransferManager(
         const val MIN_CHUNK_SIZE = 64 * 1024
         const val MAX_CHUNK_SIZE = 32 * 1024 * 1024
         const val DEFAULT_SESSION_TTL_MS = 24L * 60L * 60L * 1000L
+        const val COMPLETED_CACHE_TTL_MS = 15L * 60L * 1000L
     }
 }

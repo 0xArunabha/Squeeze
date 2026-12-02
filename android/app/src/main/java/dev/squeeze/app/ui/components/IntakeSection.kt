@@ -63,7 +63,6 @@ fun EmptyPickerBlock(
     onPickImages: () -> Unit,
     onPickPdfs: () -> Unit,
     onScanCamera: () -> Unit,
-    onOpenLanDrop: () -> Unit,
 ) {
     Surface(
         shape = RoundedCornerShape(24.dp),
@@ -102,29 +101,15 @@ fun EmptyPickerBlock(
                     modifier = Modifier.weight(1f),
                 )
             }
-            Row(
+            PickActionTile(
+                title = "Scan Pages",
+                subtitle = "Auto-snap camera",
+                icon = AppIcons.Rounded.DocumentScanner,
+                containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                contentColor = MaterialTheme.colorScheme.onSurface,
+                onClick = onScanCamera,
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                PickActionTile(
-                    title = "Scan Pages",
-                    subtitle = "Auto-snap camera",
-                    icon = AppIcons.Rounded.DocumentScanner,
-                    containerColor = MaterialTheme.colorScheme.surfaceContainer,
-                    contentColor = MaterialTheme.colorScheme.onSurface,
-                    onClick = onScanCamera,
-                    modifier = Modifier.weight(1f),
-                )
-                PickActionTile(
-                    title = "LAN Drop",
-                    subtitle = "From PC browser",
-                    icon = AppIcons.Rounded.Wifi,
-                    containerColor = MaterialTheme.colorScheme.surfaceContainer,
-                    contentColor = MaterialTheme.colorScheme.onSurface,
-                    onClick = onOpenLanDrop,
-                    modifier = Modifier.weight(1f),
-                )
-            }
+            )
         }
     }
 }
@@ -183,7 +168,6 @@ fun QueueFocusBlock(
     onPickImages: () -> Unit,
     onPickPdfs: () -> Unit,
     onScanCamera: () -> Unit,
-    onOpenLanDrop: () -> Unit,
     onTapItem: (InputItem) -> Unit,
     onMove: (from: Int, to: Int) -> Unit,
     onRemove: (InputItem) -> Unit,
@@ -228,46 +212,32 @@ fun QueueFocusBlock(
                 }
             }
 
-            // Balanced 2x2 quick-add bar so Photos, PDFs, Scan Pages, and LAN Drop never clip off-screen
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    SmallIntakePill(
-                        icon = AppIcons.Rounded.AddPhotoAlternate,
-                        label = "Photos",
-                        enabled = !isProcessing,
-                        onClick = onPickImages,
-                        modifier = Modifier.weight(1f),
-                    )
-                    SmallIntakePill(
-                        icon = AppIcons.Rounded.PictureAsPdf,
-                        label = "PDFs",
-                        enabled = !isProcessing,
-                        onClick = onPickPdfs,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    SmallIntakePill(
-                        icon = AppIcons.Rounded.DocumentScanner,
-                        label = "Scan Pages",
-                        enabled = !isProcessing,
-                        onClick = onScanCamera,
-                        modifier = Modifier.weight(1f),
-                    )
-                    SmallIntakePill(
-                        icon = AppIcons.Rounded.Wifi,
-                        label = "LAN Drop",
-                        enabled = !isProcessing,
-                        onClick = onOpenLanDrop,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
+            // Focused 3-action intake bar (File Transfer lives in the top bar across all tabs)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                SmallIntakePill(
+                    icon = AppIcons.Rounded.AddPhotoAlternate,
+                    label = "Photos",
+                    enabled = !isProcessing,
+                    onClick = onPickImages,
+                    modifier = Modifier.weight(1f),
+                )
+                SmallIntakePill(
+                    icon = AppIcons.Rounded.PictureAsPdf,
+                    label = "PDFs",
+                    enabled = !isProcessing,
+                    onClick = onPickPdfs,
+                    modifier = Modifier.weight(1f),
+                )
+                SmallIntakePill(
+                    icon = AppIcons.Rounded.DocumentScanner,
+                    label = "Scan",
+                    enabled = !isProcessing,
+                    onClick = onScanCamera,
+                    modifier = Modifier.weight(1f),
+                )
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {

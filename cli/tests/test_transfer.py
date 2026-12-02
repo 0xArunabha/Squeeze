@@ -15,12 +15,19 @@ import pytest
 
 from squeeze.cli import run_cli
 from squeeze.transfer import (
+    MdnsEndpoint,
     PinnedHTTPSConnection,
+    SendFileSpec,
     TLSPinningError,
+    TransferAuthError,
+    TransferClient,
+    TransferError,
     _encode_dns_name,
     _parse_mdns_response,
     collect_send_files,
     parse_pairing_target,
+    resolve_safe_pull_dest,
+    send_files,
 )
 
 
@@ -428,3 +435,232 @@ def test_squeeze_send_folder_parallel_chunked_resume_and_pull_range(tmp_path: Pa
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_squeeze_pull_rejects_traversal_and_absolute_paths(tmp_path: Path) -> None:
+    out_dir = tmp_path / "pulled_safe"
+    out_dir.mkdir()
+
+    for bad_name, bad_rel in [
+        ("passwd", "/etc/passwd"),
+        ("evil.bat", "C:/Users/me/Startup/evil.bat"),
+        ("evil.bat", "C:\\Users\\me\\Startup\\evil.bat"),
+        ("evil.bat", "C:evil.bat"),
+        ("secret.txt", "../../outside.txt"),
+        ("x.jpg", "subdir/../../x.jpg"),
+        ("x.jpg", "~/secret/x.jpg"),
+        ("../../evil.sh", "evil.sh"),
+        ("bad\x00.txt", "bad\x00.txt"),
+    ]:
+        with pytest.raises(TransferError):
+            resolve_safe_pull_dest(out_dir, bad_name, bad_rel)
+
+    valid = resolve_safe_pull_dest(out_dir, "photo.jpg", "Photos/Day1/photo.jpg")
+    assert valid == (out_dir / "Photos" / "Day1" / "photo.jpg").resolve()
+
+    # End-to-end pull refuses server supplying rooted/Windows-drive path
+    outside_target = tmp_path / "outside_target.txt"
+    state = _MockPhoneState(key="pull_guard_key")
+    state.pull_files["evil_0"] = {
+        "name": "evil.txt",
+        "relativePath": "/tmp/evil_outside/evil.txt",
+        "data": b"nope",
+        "mimeType": "text/plain",
+    }
+    srv, _th, url = _start_mock_phone(state)
+    try:
+        rc = run_cli(["pull", url, "-o", str(out_dir), "-q"])
+        assert rc == 1
+        assert not outside_target.exists()
+        assert list(out_dir.rglob("*")) == []
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_mdns_discovery_requires_confirmation_and_blocks_key_pin(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    fake_ep_1 = MdnsEndpoint(
+        service_name="Pixel 9",
+        host="127.0.0.1",
+        port=40443,
+        use_tls=True,
+        fingerprint_sha256="aa" * 32,
+    )
+    fake_ep_2 = MdnsEndpoint(
+        service_name="OnePlus 13",
+        host="127.0.0.2",
+        port=40443,
+        use_tls=True,
+        fingerprint_sha256="bb" * 32,
+    )
+
+    monkeypatch.setattr("squeeze.transfer.discover_mdns_phones", lambda timeout=1.6: [fake_ep_1])
+    monkeypatch.setattr("squeeze.transfer.sys.stdin.isatty", lambda: False)
+
+    # 1. Never auto-trust single mDNS responder in non-interactive mode without --fp or QR URL
+    rc_unconfirmed = run_cli(["pull", "-o", str(tmp_path / "m1")])
+    assert rc_unconfirmed == 1
+
+    # 2. Never send --key or --pin to an mDNS-discovered fingerprint without --fp or QR URL
+    from squeeze.transfer import _resolve_target
+    import argparse
+
+    ns_key = argparse.Namespace(discover=True, mdns=False, key="secret_key", pin=None, fp=None, http=False, trust_lan=True)
+    with pytest.raises(TransferAuthError, match="Refusing to send --key or --pin"):
+        _resolve_target(ns_key, None)
+
+    ns_pin = argparse.Namespace(discover=True, mdns=False, key=None, pin="12345678", fp=None, http=False, trust_lan=False)
+    with pytest.raises(TransferAuthError, match="Refusing to send --key or --pin"):
+        _resolve_target(ns_pin, None)
+
+    # 3. Multiple responders in TTY prompt device selection + visual confirmation and respect selection #2
+    monkeypatch.setattr("squeeze.transfer.discover_mdns_phones", lambda timeout=1.6: [fake_ep_1, fake_ep_2])
+    monkeypatch.setattr("squeeze.transfer.sys.stdin.isatty", lambda: True)
+    answers = iter(["2", "y"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
+
+    ns_pick = argparse.Namespace(discover=True, mdns=False, key=None, pin=None, fp=None, http=False, trust_lan=False)
+    chosen = _resolve_target(ns_pick, None)
+    assert chosen.host == "127.0.0.2"
+    assert chosen.fingerprint_sha256 == "bb" * 32
+
+
+def test_send_handles_async_commit_202_and_409_in_progress(tmp_path: Path) -> None:
+    payload = bytes((i * 19) % 251 for i in range(180_000))
+    f = tmp_path / "slow_hash.bin"
+    f.write_bytes(payload)
+    chunk_sz = 65_536
+
+    class _AsyncCommitHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        commit_calls = 0
+        status_calls = 0
+        chunks: dict[int, bytes] = {}
+        expected_sha = ""
+
+        def log_message(self, fmt: str, *args: object) -> None:
+            return
+
+        def _send(self, code: int, obj: dict) -> None:
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            path = urllib.parse.urlparse(self.path).path
+            if path == "/api/v1/info":
+                self._send(200, {"protocolVersion": 2, "tls": False, "defaultChunkSize": chunk_sz})
+            elif path == "/api/v1/sessions/slow_1":
+                _AsyncCommitHandler.status_calls += 1
+                if _AsyncCommitHandler.status_calls < 2:
+                    self._send(202, {"state": "committing", "ok": False})
+                else:
+                    self._send(200, {"ok": True, "state": "committed", "sha256": _AsyncCommitHandler.expected_sha})
+            else:
+                self._send(404, {})
+
+        def do_POST(self) -> None:
+            path = urllib.parse.urlparse(self.path).path
+            clen = int(self.headers.get("Content-Length") or "0")
+            body = self.rfile.read(clen) if clen > 0 else b""
+            if path == "/api/v1/sessions":
+                req = json.loads(body.decode("utf-8"))
+                _AsyncCommitHandler.expected_sha = req["sha256"]
+                self._send(
+                    201,
+                    {
+                        "sessionId": "slow_1",
+                        "chunkSize": chunk_sz,
+                        "totalChunks": 3,
+                        "completedChunks": [],
+                        "resumed": False,
+                    },
+                )
+            elif path == "/api/v1/sessions/slow_1/commit":
+                _AsyncCommitHandler.commit_calls += 1
+                # First return 409 "Commit already in progress" to exercise fallback polling recovery
+                self._send(409, {"ok": False, "state": "committing", "error": "Commit already in progress"})
+            else:
+                self._send(404, {})
+
+        def do_PUT(self) -> None:
+            clen = int(self.headers.get("Content-Length") or "0")
+            data = self.rfile.read(clen)
+            idx = int(self.path.rsplit("/", 1)[-1])
+            _AsyncCommitHandler.chunks[idx] = data
+            self._send(200, {"ok": True})
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _AsyncCommitHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    host, port = srv.server_address
+    try:
+        rc = run_cli(["send", str(f), f"http://{host}:{port}/?key=k1", "--chunk-size", str(chunk_sz), "-q"])
+        assert rc == 0
+        assert _AsyncCommitHandler.commit_calls == 1
+        assert _AsyncCommitHandler.status_calls >= 2
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_rejected_upload_surfaces_507_and_415_instead_of_broken_pipe(tmp_path: Path) -> None:
+    # 1. Raw socket server sending HTTP 507 + closing IMMEDIATELY after reading headers (simulating full storage)
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(4)
+    host, port = listener.getsockname()
+    stop_flag = threading.Event()
+
+    def _serve_early_507() -> None:
+        while not stop_flag.is_set():
+            try:
+                listener.settimeout(0.2)
+                conn, _addr = listener.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with conn:
+                conn.settimeout(2.0)
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    pkt = conn.recv(4096)
+                    if not pkt:
+                        break
+                    buf += pkt
+                first_line = buf.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+                if " /api/v1/info " in first_line:
+                    payload = json.dumps({"protocolVersion": 2, "tls": False, "defaultChunkSize": 8 * 1024 * 1024}).encode()
+                    conn.sendall(
+                        f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode()
+                        + payload
+                    )
+                else:
+                    msg = b"Not enough free storage space"
+                    conn.sendall(
+                        f"HTTP/1.1 507 Insufficient Storage\r\nContent-Type: text/plain\r\nContent-Length: {len(msg)}\r\nConnection: close\r\n\r\n".encode()
+                        + msg
+                    )
+
+    th = threading.Thread(target=_serve_early_507, daemon=True)
+    th.start()
+
+    big_small = tmp_path / "full_disk_upload.bin"
+    big_small.write_bytes(b"Z" * (2 * 1024 * 1024))
+    target = parse_pairing_target(f"http://{host}:{port}/?key=abc", force_http=True)
+    spec = collect_send_files([str(big_small)])[0]
+    try:
+        with pytest.raises(TransferError) as exc_info:
+            send_files(target, [spec], quiet=True)
+        err_text = str(exc_info.value)
+        assert "507" in err_text
+        assert "Not enough free storage space" in err_text
+        assert "Broken pipe" not in err_text
+    finally:
+        stop_flag.set()
+        listener.close()
+        th.join(timeout=2.0)

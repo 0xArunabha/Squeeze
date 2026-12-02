@@ -451,6 +451,9 @@ class SqueezeViewModel(application: Application) : AndroidViewModel(application)
                         receivedTransfers.removeAt(receivedTransfers.lastIndex)
                     }
                     refreshLanSnapshot()
+                    lanDropUrl?.let { url ->
+                        SqueezeForegroundService.updateTransferProgress(appContext, url, lanDropReceivedCount)
+                    }
                 }
             },
             pullableFilesProvider = { buildPullableFilesList() },
@@ -470,6 +473,12 @@ class SqueezeViewModel(application: Application) : AndroidViewModel(application)
                 lanPairingKey = server.pairingKey
                 lanSessionPin = server.sessionPin
                 lanDropError = null
+                SqueezeForegroundService.onTransferStopRequested = {
+                    viewModelScope.launch(Dispatchers.Main) {
+                        stopLanDrop()
+                    }
+                }
+                SqueezeForegroundService.startTransfer(appContext, startedUrl, lanDropReceivedCount)
                 mdnsAdvertiser.start(
                     port = server.listenPort,
                     useTls = server.useTls,
@@ -650,6 +659,8 @@ class SqueezeViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun stopLanServerOnly() {
+        SqueezeForegroundService.onTransferStopRequested = null
+        SqueezeForegroundService.stopTransfer(appContext)
         mdnsAdvertiser.stop()
         runCatching { lanDropServer?.stop() }
         lanDropServer = null

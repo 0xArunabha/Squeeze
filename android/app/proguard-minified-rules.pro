@@ -17,6 +17,7 @@
 -keep class dev.squeeze.app.ChunkSessionInitResult { *; }
 -keep class dev.squeeze.app.ChunkWriteResult { *; }
 -keep class dev.squeeze.app.ChunkedTransferManager { *; }
+-keep class dev.squeeze.app.CommitState { *; }
 -keep class dev.squeeze.app.DirectHotspotController { *; }
 -keep class dev.squeeze.app.HistoryStore { *; }
 -keep class dev.squeeze.app.HotspotStatus { *; }
@@ -42,15 +43,18 @@
 -keep class dev.squeeze.app.PdfSplitMode { *; }
 -keep class dev.squeeze.app.PdfToolKind { *; }
 -keep class dev.squeeze.app.PdfToolRequest** { *; }
+-keep class dev.squeeze.app.PinRateLimiter** { *; }
 -keep class dev.squeeze.app.ProcessedDocRecord { *; }
 -keep class dev.squeeze.app.PullableFileEntry { *; }
 -keep class dev.squeeze.app.ReceivedTransferEntry { *; }
 -keep class dev.squeeze.app.SavedPreferences { *; }
 -keep class dev.squeeze.app.ScanFilter { *; }
 -keep class dev.squeeze.app.SessionCommitResult { *; }
+-keep class dev.squeeze.app.SessionStatusResult { *; }
 -keep class dev.squeeze.app.SignatureStore { *; }
 -keep class dev.squeeze.app.SqueezeConfig { *; }
 -keep class dev.squeeze.app.SqueezeEngine { *; }
+-keep class dev.squeeze.app.SqueezeForegroundService** { *; }
 -keep class dev.squeeze.app.SqueezeResultItem { *; }
 -keep class dev.squeeze.app.SqueezeViewModel { *; }
 -keep class dev.squeeze.app.StageResult** { *; }

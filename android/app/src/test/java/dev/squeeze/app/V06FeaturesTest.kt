@@ -407,4 +407,48 @@ class V06FeaturesTest {
         assertTrue(TransferStorage.isDisallowedInterface("rmnet_data0"))
         assertTrue(TransferStorage.isDisallowedInterface("tun0"))
     }
+
+    @Test
+    fun pinRateLimiterPreservesLockoutWhenGuessesContinueWhileLocked() {
+        val limiter = PinRateLimiter(maxFailures = 5, lockoutDurationMs = 60_000L)
+        val ip = "192.168.1.42"
+        val t0 = 1_000_000L
+
+        // First 4 wrong attempts stay unlocked
+        repeat(4) { i ->
+            assertEquals(0L, limiter.recordFailure(ip, nowMs = t0 + i * 100L))
+            assertEquals(0L, limiter.remainingLockoutMs(ip, nowMs = t0 + i * 100L))
+        }
+
+        // 5th wrong attempt triggers 60s lockout
+        val lockMs = limiter.recordFailure(ip, nowMs = t0 + 500L)
+        assertEquals(60_000L, lockMs)
+        assertTrue(limiter.remainingLockoutMs(ip, nowMs = t0 + 600L) > 59_000L)
+
+        // Wrong guess while ALREADY locked MUST preserve lockout and NOT reset failure count
+        val whileLockedRem = limiter.recordFailure(ip, nowMs = t0 + 5_000L)
+        assertEquals(55_500L, whileLockedRem)
+        assertEquals(55_400L, limiter.remainingLockoutMs(ip, nowMs = t0 + 5_100L))
+
+        // 10 more rapid guesses while locked still stay locked until t0 + 60_500L
+        repeat(10) { step ->
+            val rem = limiter.recordFailure(ip, nowMs = t0 + 10_000L + step)
+            assertTrue("Guess $step while locked must stay locked ($rem ms)", rem > 40_000L)
+        }
+        assertTrue(limiter.remainingLockoutMs(ip, nowMs = t0 + 60_400L) > 0L)
+
+        // Once lockout expires, a single wrong attempt starts a fresh cycle cleanly
+        assertEquals(0L, limiter.remainingLockoutMs(ip, nowMs = t0 + 61_000L))
+        assertEquals(0L, limiter.recordFailure(ip, nowMs = t0 + 61_001L))
+    }
+
+    @Test
+    fun sanitizeFileNamePreservesUnicodeLettersAndStripsUnsafeCharacters() {
+        assertEquals("ছবি.jpg", InputStaging.sanitizeFileName("ছবি.jpg"))
+        assertEquals("आवेदन पत्र.pdf", InputStaging.sanitizeFileName("आवेदन पत्र.pdf"))
+        assertEquals("résumé_2026.pdf", InputStaging.sanitizeFileName("résumé_2026.pdf"))
+        assertEquals("日本語ファイル.png", InputStaging.sanitizeFileName("日本語ファイル.png"))
+        assertEquals("photo.jpg", InputStaging.sanitizeFileName("../../files/photo.jpg"))
+        assertEquals("ছবি_2026_.jpg", InputStaging.sanitizeFileName("../dir/ছবি:2026?.jpg\u0000"))
+    }
 }

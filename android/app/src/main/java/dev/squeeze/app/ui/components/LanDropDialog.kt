@@ -6,8 +6,15 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.widget.Toast
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -39,10 +46,14 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
@@ -100,6 +111,12 @@ fun LanDropDialog(
     val qrBitmap = remember(qrTarget) {
         qrTarget?.let { generateQrBitmap(it, 480) }
     }
+    var showAdvancedNetwork by remember { mutableStateOf(false) }
+    val networkExpanded = showAdvancedNetwork || hotspotStatus.active || !hotspotStatus.error.isNullOrBlank()
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (networkExpanded) 90f else 0f,
+        label = "networkChevron",
+    )
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(
@@ -127,12 +144,12 @@ fun LanDropDialog(
                         Icon(AppIcons.Rounded.Wifi, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                         Column {
                             Text(
-                                "Direct LAN Transfer",
+                                "File Transfer",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
                             )
                             Text(
-                                "No size limit • Resumable 8 MB chunks",
+                                "Direct LAN & USB • No size limit",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -156,401 +173,449 @@ fun LanDropDialog(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-
-                // Active link endpoints + mDNS discovery badge
-                if (endpoints.isNotEmpty() || mdnsName != null) {
-                    FlowRow(
+                    // Pairing mode selector: CLI/QR TLS vs Browser HTTP fallback
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        endpoints.forEach { ep ->
-                            Surface(
-                                color = MaterialTheme.colorScheme.secondaryContainer,
-                                shape = RoundedCornerShape(999.dp),
-                            ) {
-                                Text(
-                                    "${ep.kind.label}: ${ep.ip}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                                )
-                            }
-                        }
-                        mdnsName?.let { svc ->
-                            Surface(
-                                color = MaterialTheme.colorScheme.primaryContainer,
-                                shape = RoundedCornerShape(999.dp),
-                            ) {
-                                Text(
-                                    "mDNS: $svc",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // Pairing mode selector: CLI/QR TLS vs Browser HTTP fallback
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    FilterChip(
-                        selected = useTls,
-                        onClick = { onToggleTlsMode(true) },
-                        label = { Text("CLI & QR (TLS)") },
-                        modifier = Modifier.weight(1f),
-                    )
-                    FilterChip(
-                        selected = !useTls,
-                        onClick = { onToggleTlsMode(false) },
-                        label = { Text("Browser (HTTP)") },
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-
-                if (serverError != null) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.errorContainer,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(
-                            serverError,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
-                            modifier = Modifier.padding(12.dp),
+                        FilterChip(
+                            selected = useTls,
+                            onClick = { onToggleTlsMode(true) },
+                            label = { Text("CLI & QR (TLS)") },
+                            modifier = Modifier.weight(1f),
+                        )
+                        FilterChip(
+                            selected = !useTls,
+                            onClick = { onToggleTlsMode(false) },
+                            label = { Text("Browser (HTTP)") },
+                            modifier = Modifier.weight(1f),
                         )
                     }
-                } else {
-                    if (qrBitmap != null) {
-                        Box(
-                            modifier = Modifier
-                                .size(190.dp)
-                                .clip(RoundedCornerShape(20.dp))
-                                .background(Color.White)
-                                .padding(10.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Image(
-                                bitmap = qrBitmap.asImageBitmap(),
-                                contentDescription = "LAN Drop QR code",
-                                modifier = Modifier.size(170.dp),
-                            )
-                        }
-                    }
 
-                    serverUrl?.let { url ->
+                    if (serverError != null) {
                         Surface(
-                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            color = MaterialTheme.colorScheme.errorContainer,
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Column(
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            Text(
+                                serverError,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.padding(12.dp),
+                            )
+                        }
+                    } else {
+                        if (qrBitmap != null) {
+                            Box(
+                                modifier = Modifier
+                                    .size(180.dp)
+                                    .clip(RoundedCornerShape(20.dp))
+                                    .background(Color.White)
+                                    .padding(10.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Image(
+                                    bitmap = qrBitmap.asImageBitmap(),
+                                    contentDescription = "File Transfer QR code",
+                                    modifier = Modifier.size(160.dp),
+                                )
+                            }
+                        }
+
+                        serverUrl?.let { url ->
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceContainer,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                            Text(
+                                                url,
+                                                style = MaterialTheme.typography.labelLarge,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.primary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            if (useTls && certShortFingerprint.isNotEmpty()) {
+                                                Text(
+                                                    "Fingerprint: $certShortFingerprint",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            } else if (!useTls && pinEnabled && sessionPin.isNotEmpty()) {
+                                                Text(
+                                                    "Session PIN: $sessionPin",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = MaterialTheme.colorScheme.onSurface,
+                                                )
+                                            }
+                                        }
+                                        FilledTonalButton(
+                                            onClick = {
+                                                val clipValue = if (useTls && qrTarget != null) qrTarget else url
+                                                copyToClipboard(context, "Squeeze Transfer URL", clipValue)
+                                                Toast.makeText(
+                                                    context,
+                                                    if (useTls) "Copied pairing URL" else "Copied LAN URL",
+                                                    Toast.LENGTH_SHORT,
+                                                ).show()
+                                            },
+                                            shape = RoundedCornerShape(12.dp),
+                                        ) {
+                                            Icon(AppIcons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Copy")
+                                        }
+                                    }
+
+                                    if (useTls && qrTarget != null) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            OutlinedButton(
+                                                onClick = {
+                                                    val cmd = "squeeze send <file_or_dir> \"$qrTarget\""
+                                                    copyToClipboard(context, "Squeeze CLI Command", cmd)
+                                                    Toast.makeText(context, "Copied send command", Toast.LENGTH_SHORT).show()
+                                                },
+                                                modifier = Modifier.weight(1f),
+                                                shape = RoundedCornerShape(10.dp),
+                                            ) {
+                                                Text("Copy send cmd", style = MaterialTheme.typography.labelSmall)
+                                            }
+                                            OutlinedButton(
+                                                onClick = {
+                                                    val cmd = "squeeze pull \"$qrTarget\""
+                                                    copyToClipboard(context, "Squeeze Pull Command", cmd)
+                                                    Toast.makeText(context, "Copied pull command", Toast.LENGTH_SHORT).show()
+                                                },
+                                                modifier = Modifier.weight(1f),
+                                                shape = RoundedCornerShape(10.dp),
+                                            ) {
+                                                Text("Copy pull cmd", style = MaterialTheme.typography.labelSmall)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (!useTls) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceContainer,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.Lock,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Column {
+                                            Text(
+                                                "Require 8-digit PIN",
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.Medium,
+                                            )
+                                            Text(
+                                                if (pinEnabled) "PIN $sessionPin (locks out after 5 wrong tries)" else "Anyone on LAN can connect",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
+                                    Switch(
+                                        checked = pinEnabled,
+                                        onCheckedChange = onTogglePin,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Destination selector (Downloads / Custom Folder / Compress Queue)
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                "Save incoming files to",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
+                                TransferDestination.entries.forEach { dest ->
+                                    FilterChip(
+                                        selected = destination == dest,
+                                        onClick = {
+                                            if (dest == TransferDestination.CUSTOM_FOLDER && customFolderLabel.isBlank()) {
+                                                onPickCustomFolder()
+                                            } else {
+                                                onSelectDestination(dest)
+                                            }
+                                        },
+                                        label = { Text(dest.label, style = MaterialTheme.typography.labelSmall) },
+                                    )
+                                }
+                            }
+                            if (destination == TransferDestination.CUSTOM_FOLDER) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                                        Text(
-                                            url,
-                                            style = MaterialTheme.typography.labelLarge,
-                                            fontWeight = FontWeight.Bold,
-                                            color = MaterialTheme.colorScheme.primary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                        if (useTls && certShortFingerprint.isNotEmpty()) {
-                                            Text(
-                                                "Pinned TLS: $certShortFingerprint",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            )
-                                        } else if (!useTls && pinEnabled && sessionPin.isNotEmpty()) {
-                                            Text(
-                                                "Session PIN: $sessionPin",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = MaterialTheme.colorScheme.onSurface,
-                                            )
-                                        }
-                                    }
-                                    FilledTonalButton(
-                                        onClick = {
-                                            val clipValue = if (useTls && qrTarget != null) qrTarget else url
-                                            copyToClipboard(context, "Squeeze Transfer URL", clipValue)
-                                            Toast.makeText(
-                                                context,
-                                                if (useTls) "Copied pairing URL" else "Copied LAN URL",
-                                                Toast.LENGTH_SHORT,
-                                            ).show()
-                                        },
-                                        shape = RoundedCornerShape(12.dp),
-                                    ) {
-                                        Icon(AppIcons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Spacer(Modifier.width(4.dp))
-                                        Text("Copy")
+                                    Text(
+                                        customFolderLabel.ifBlank { "No folder picked" },
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.weight(1f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    TextButton(onClick = onPickCustomFolder) {
+                                        Text("Change folder")
                                     }
                                 }
+                            }
+                        }
+                    }
 
-                                if (useTls && qrTarget != null) {
+                    // Collapsible Hotspot, USB & Network Details
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable { showAdvancedNetwork = !networkExpanded }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        "Hotspot, USB & Network Details",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    val detailHint = when {
+                                        hotspotStatus.active && hotspotStatus.ssid != null ->
+                                            "Hotspot active: ${hotspotStatus.ssid}"
+                                        endpoints.isNotEmpty() ->
+                                            endpoints.joinToString(" • ") { "${it.kind.label}: ${it.ip}" }
+                                        else -> "Direct hotspot, USB tethering & alternate links"
+                                    }
+                                    Text(
+                                        detailHint,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (hotspotStatus.active) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Icon(
+                                    AppIcons.Rounded.ChevronRight,
+                                    contentDescription = if (networkExpanded) "Collapse network details" else "Expand network details",
+                                    modifier = Modifier
+                                        .size(20.dp)
+                                        .rotate(chevronRotation),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+
+                            AnimatedVisibility(
+                                visible = networkExpanded,
+                                enter = expandVertically() + fadeIn(),
+                                exit = shrinkVertically() + fadeOut(),
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    if (endpoints.isNotEmpty() || mdnsName != null) {
+                                        FlowRow(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            endpoints.forEach { ep ->
+                                                Surface(
+                                                    color = MaterialTheme.colorScheme.secondaryContainer,
+                                                    shape = RoundedCornerShape(999.dp),
+                                                ) {
+                                                    Text(
+                                                        "${ep.kind.label}: ${ep.ip}",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                                    )
+                                                }
+                                            }
+                                            mdnsName?.let { svc ->
+                                                Surface(
+                                                    color = MaterialTheme.colorScheme.primaryContainer,
+                                                    shape = RoundedCornerShape(999.dp),
+                                                ) {
+                                                    Text(
+                                                        "mDNS: $svc",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if (alternativeUrls.isNotEmpty()) {
+                                        Text(
+                                            "Also listening: ${alternativeUrls.joinToString(" • ")}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+
+                                    if (hotspotStatus.active && hotspotStatus.ssid != null) {
+                                        Text(
+                                            "Hotspot Wi-Fi: ${hotspotStatus.ssid} • Pass: ${hotspotStatus.passphrase ?: "(open)"}",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    } else if (!hotspotStatus.error.isNullOrBlank()) {
+                                        Text(
+                                            hotspotStatus.error,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.error,
+                                        )
+                                    } else {
+                                        Text(
+                                            "Connect PC to phone hotspot or enable USB tethering for maximum speed without a router.",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            textAlign = TextAlign.Start,
+                                        )
+                                    }
+
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
                                         OutlinedButton(
-                                            onClick = {
-                                                val cmd = "squeeze send <file_or_dir> \"$qrTarget\""
-                                                copyToClipboard(context, "Squeeze CLI Command", cmd)
-                                                Toast.makeText(context, "Copied CLI command", Toast.LENGTH_SHORT).show()
-                                            },
+                                            onClick = onToggleLocalHotspot,
                                             modifier = Modifier.weight(1f),
-                                            shape = RoundedCornerShape(10.dp),
+                                            shape = RoundedCornerShape(12.dp),
                                         ) {
-                                            Text("Copy send cmd", style = MaterialTheme.typography.labelSmall)
+                                            Text(
+                                                if (hotspotStatus.active) "Stop Hotspot" else "Direct Hotspot",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                maxLines = 1,
+                                            )
                                         }
                                         OutlinedButton(
-                                            onClick = {
-                                                val cmd = "squeeze pull \"$qrTarget\""
-                                                copyToClipboard(context, "Squeeze Pull Command", cmd)
-                                                Toast.makeText(context, "Copied pull command", Toast.LENGTH_SHORT).show()
-                                            },
+                                            onClick = onOpenTetherSettings,
                                             modifier = Modifier.weight(1f),
-                                            shape = RoundedCornerShape(10.dp),
+                                            shape = RoundedCornerShape(12.dp),
                                         ) {
-                                            Text("Copy pull cmd", style = MaterialTheme.typography.labelSmall)
+                                            Text(
+                                                "USB / Hotspot Settings",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
                                         }
                                     }
-                                }
-
-                                if (alternativeUrls.isNotEmpty()) {
-                                    Text(
-                                        "Also listening: ${alternativeUrls.joinToString(" • ")}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
                                 }
                             }
                         }
                     }
 
-                    if (!useTls) {
+                    if (receivedCount > 0) {
                         Surface(
-                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            color = MaterialTheme.colorScheme.primaryContainer,
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 14.dp, vertical = 6.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    modifier = Modifier.weight(1f),
-                                ) {
-                                    Icon(
-                                        Icons.Rounded.Lock,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                    Column {
-                                        Text(
-                                            "Require 8-digit PIN",
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            fontWeight = FontWeight.Medium,
-                                        )
-                                        Text(
-                                            if (pinEnabled) "PIN $sessionPin (locks out after 5 wrong tries)" else "Anyone on LAN can connect",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                }
-                                Switch(
-                                    checked = pinEnabled,
-                                    onCheckedChange = onTogglePin,
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // Destination selector (MediaStore Downloads / Custom SAF Folder / Compress Queue)
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            "Save incoming files to",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            TransferDestination.entries.forEach { dest ->
-                                FilterChip(
-                                    selected = destination == dest,
-                                    onClick = {
-                                        if (dest == TransferDestination.CUSTOM_FOLDER && customFolderLabel.isBlank()) {
-                                            onPickCustomFolder()
-                                        } else {
-                                            onSelectDestination(dest)
-                                        }
-                                    },
-                                    label = { Text(dest.label, style = MaterialTheme.typography.labelSmall) },
-                                )
-                            }
-                        }
-                        if (destination == TransferDestination.CUSTOM_FOLDER) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
+                            Column(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
                                 Text(
-                                    customFolderLabel.ifBlank { "No folder picked" },
+                                    "Transferred $receivedCount file${if (receivedCount == 1) "" else "s"}",
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
                                     style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.weight(1f),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
+                                    fontWeight = FontWeight.Bold,
                                 )
-                                TextButton(onClick = onPickCustomFolder) {
-                                    Text("Change folder")
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Direct PC <-> Phone Link (Local-only Hotspot or USB Tethering without a router)
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Text(
-                            "Direct Link (No Router)",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        if (hotspotStatus.active && hotspotStatus.ssid != null) {
-                            Text(
-                                "Hotspot Wi-Fi: ${hotspotStatus.ssid} • Pass: ${hotspotStatus.passphrase ?: "(open)"}",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.primary,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        } else if (!hotspotStatus.error.isNullOrBlank()) {
-                            Text(
-                                hotspotStatus.error,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.error,
-                            )
-                        } else {
-                            Text(
-                                "Connect PC to phone hotspot or enable USB tethering for maximum speed.",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                textAlign = TextAlign.Start,
-                            )
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            OutlinedButton(
-                                onClick = onToggleLocalHotspot,
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(12.dp),
-                            ) {
-                                Text(
-                                    if (hotspotStatus.active) "Stop Hotspot" else "Direct Hotspot",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    maxLines = 1,
-                                )
-                            }
-                            OutlinedButton(
-                                onClick = onOpenTetherSettings,
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(12.dp),
-                            ) {
-                                Text(
-                                    "USB / Hotspot Settings",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                    }
-                }
-
-                if (receivedCount > 0) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Text(
-                                "Transferred $receivedCount file${if (receivedCount == 1) "" else "s"}",
-                                color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold,
-                            )
-                            receivedTransfers.take(3).forEach { entry ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Text(
-                                        "${entry.name} (${SizeUtils.formatSize(entry.sizeBytes)}) -> ${entry.destinationLabel}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    if (entry.destinationUri != null || entry.localFile != null) {
-                                        TextButton(onClick = { onCompressTransfer(entry) }) {
-                                            Text("Compress", style = MaterialTheme.typography.labelSmall)
+                                receivedTransfers.take(3).forEach { entry ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            "${entry.name} (${SizeUtils.formatSize(entry.sizeBytes)}) -> ${entry.destinationLabel}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        if (entry.destinationUri != null || entry.localFile != null) {
+                                            TextButton(onClick = { onCompressTransfer(entry) }) {
+                                                Text("Compress", style = MaterialTheme.typography.labelSmall)
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                }
                 }
 
                 Row(

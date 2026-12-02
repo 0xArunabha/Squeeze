@@ -37,11 +37,14 @@ object InputStaging {
             .substringAfterLast('\\')
             .trim()
             .trimStart('.')
-        val cleaned = base.replace(Regex("[^A-Za-z0-9._ -]"), "_")
+        val cleaned = base
+            .replace("\u0000", "")
+            .replace(Regex("[^\\p{L}\\p{M}\\p{N}._ -]"), "_")
+            .replace(Regex("[\\u0001-\\u001F\\u007F]"), "_")
             .replace(Regex("_{2,}"), "_")
-            .trim(' ', '.')
+            .trim('_', ' ', '.')
             .take(120)
-            .trim(' ', '.')
+            .trim('_', ' ', '.')
         return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") {
             "${fallbackPrefix}_${System.currentTimeMillis()}"
         } else {

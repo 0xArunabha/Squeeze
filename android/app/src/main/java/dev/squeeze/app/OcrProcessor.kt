@@ -83,7 +83,7 @@ class OcrSession : AutoCloseable {
                     latch.countDown()
                 }
 
-            val deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(15)
+            val deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
             while (true) {
                 if (isCancelled()) throw CancellationException("Cancelled by user")
                 val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())

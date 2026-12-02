@@ -259,20 +259,9 @@ fun SqueezeScreen(vm: SqueezeViewModel) {
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            when (event) {
-                Lifecycle.Event.ON_STOP -> {
-                    if (vm.lanDropUrl != null && !unlockedCheckSuppressOnStop) {
-                        showLanDropDialog = false
-                        vm.stopLanDrop()
-                    }
-                }
-                Lifecycle.Event.ON_RESUME -> {
-                    if (unlockedCheckSuppressOnStop) {
-                        unlockedCheckSuppressOnStop = false
-                        vm.refreshLanEndpoints()
-                    }
-                }
-                else -> Unit
+            if (event == Lifecycle.Event.ON_RESUME && unlockedCheckSuppressOnStop) {
+                unlockedCheckSuppressOnStop = false
+                vm.refreshLanEndpoints()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -470,6 +459,51 @@ fun SqueezeScreen(vm: SqueezeViewModel) {
                         }
                     },
                     actions = {
+                        val transferActive = vm.lanDropUrl != null
+                        Surface(
+                            color = if (transferActive) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerHigh
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier
+                                .padding(end = 4.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable { showLanDropDialog = true },
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                if (transferActive) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(MaterialTheme.colorScheme.primary),
+                                    )
+                                } else {
+                                    Icon(
+                                        AppIcons.Rounded.Wifi,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                                Text(
+                                    "Transfer",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (transferActive) {
+                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    },
+                                )
+                            }
+                        }
                         IconButton(onClick = { showSettingsSheet = true }) {
                             Icon(Icons.Rounded.Settings, contentDescription = "Preferences")
                         }
@@ -518,6 +552,78 @@ fun SqueezeScreen(vm: SqueezeViewModel) {
                         activeSection = next
                     },
                 )
+
+                // Persistent Transfer status banner accessible across all tabs (Compress, Tools, Records)
+                AnimatedVisibility(
+                    visible = vm.lanDropUrl != null,
+                    enter = expandVertically() + fadeIn(),
+                    exit = shrinkVertically() + fadeOut(),
+                ) {
+                    val activeUrl = vm.lanDropUrl.orEmpty()
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        shape = RoundedCornerShape(18.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(18.dp))
+                            .clickable { showLanDropDialog = true },
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(
+                                    AppIcons.Rounded.Wifi,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Column {
+                                    Text(
+                                        "Transfer Live • $activeUrl",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    val modeNote = if (prefs.lanUseTls) {
+                                        prefs.transferDestination.label
+                                    } else if (vm.lanPinEnabled && vm.lanSessionPin.isNotEmpty()) {
+                                        "PIN ${vm.lanSessionPin}"
+                                    } else {
+                                        "Tap for QR"
+                                    }
+                                    val recLabel = if (vm.lanDropReceivedCount > 0) {
+                                        "${vm.lanDropReceivedCount} received • $modeNote"
+                                    } else {
+                                        "$modeNote • Tap for QR & CLI"
+                                    }
+                                    Text(
+                                        recLabel,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
+                                    )
+                                }
+                            }
+                            TextButton(onClick = vm::stopLanDrop) {
+                                Text(
+                                    "Stop",
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                        }
+                    }
+                }
 
                 AnimatedContent(
                     targetState = activeSection,
@@ -652,78 +758,7 @@ fun SqueezeScreen(vm: SqueezeViewModel) {
 
                         AppSection.COMPRESS -> {
                             Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                AnimatedVisibility(
-                    visible = vm.lanDropUrl != null,
-                    enter = expandVertically() + fadeIn(),
-                    exit = shrinkVertically() + fadeOut(),
-                ) {
-                    val activeUrl = vm.lanDropUrl.orEmpty()
-                    Surface(
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        shape = RoundedCornerShape(18.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(18.dp))
-                            .clickable { showLanDropDialog = true },
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 10.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                Icon(
-                                    AppIcons.Rounded.Wifi,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Column {
-                                    Text(
-                                        "LAN Drop Live • $activeUrl",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    val modeNote = if (prefs.lanUseTls) {
-                                        prefs.transferDestination.label
-                                    } else if (vm.lanPinEnabled && vm.lanSessionPin.isNotEmpty()) {
-                                        "PIN ${vm.lanSessionPin}"
-                                    } else {
-                                        "Tap for QR"
-                                    }
-                                    val recLabel = if (vm.lanDropReceivedCount > 0) {
-                                        "${vm.lanDropReceivedCount} received • $modeNote"
-                                    } else {
-                                        "$modeNote • Tap for QR & CLI"
-                                    }
-                                    Text(
-                                        recLabel,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
-                                    )
-                                }
-                            }
-                            TextButton(onClick = vm::stopLanDrop) {
-                                Text(
-                                    "Stop",
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                    fontWeight = FontWeight.Bold,
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // 1. Clean Intake Card (2x2 Grid when empty, Ordered Queue when populated)
+                // 1. Clean Intake Card (Focused grid when empty, Ordered Queue when populated)
                 AnimatedContent(
                     targetState = inputs.isEmpty(),
                     transitionSpec = {
@@ -745,7 +780,6 @@ fun SqueezeScreen(vm: SqueezeViewModel) {
                             onPickImages = { imagePicker.launch(supportedImageMimes) },
                             onPickPdfs = { pdfPicker.launch(arrayOf("application/pdf")) },
                             onScanCamera = ::launchLiveOrFallbackScanner,
-                            onOpenLanDrop = { showLanDropDialog = true },
                         )
                     } else {
                         QueueFocusBlock(
@@ -755,7 +789,6 @@ fun SqueezeScreen(vm: SqueezeViewModel) {
                             onPickImages = { imagePicker.launch(supportedImageMimes) },
                             onPickPdfs = { pdfPicker.launch(arrayOf("application/pdf")) },
                             onScanCamera = ::launchLiveOrFallbackScanner,
-                            onOpenLanDrop = { showLanDropDialog = true },
                             onTapItem = { item ->
                                 when {
                                     item.kind == InputKind.IMAGE -> cropItem = item
