@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+dist/
+build/
+.pytest_cache/
+
+# CLI test/sample outputs
+squeeze_out/
+
+# Android / Gradle
+android/.gradle/
+android/.kotlin/
+android/.idea/
+android/build/
+android/**/build/
+android/local.properties
+*.iml
+*.apk
+*.aab
+*.keystore
+*.jks
+keystore.properties
+
+# OS
+.DS_Store
+Thumbs.db

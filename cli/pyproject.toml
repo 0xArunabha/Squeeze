@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "squeeze-cli"
+version = "0.1.0"
+description = "One-command batch image and PDF converter/compressor"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pillow>=10.4.0",
+    "pillow-heif>=0.18.0",
+    "pypdf>=5.0.0",
+    "pypdfium2>=4.30.0",
+]
+
+[project.scripts]
+squeeze = "squeeze.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/squeeze"]
