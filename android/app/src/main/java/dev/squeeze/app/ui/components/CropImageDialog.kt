@@ -22,14 +22,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.RotateRight
-import androidx.compose.material.icons.automirrored.rounded.Undo
-import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.CropRotate
-import androidx.compose.material.icons.rounded.DeleteSweep
-import androidx.compose.material.icons.rounded.Draw
-import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
@@ -177,13 +170,13 @@ fun CropImageDialog(
                     FilterChip(
                         selected = editMode == EditCanvasMode.CROP,
                         onClick = { editMode = EditCanvasMode.CROP },
-                        leadingIcon = { Icon(Icons.Rounded.CropRotate, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        leadingIcon = { Icon(AppIcons.Rounded.CropRotate, contentDescription = null, modifier = Modifier.size(16.dp)) },
                         label = { Text("Crop & Edges") },
                     )
                     FilterChip(
                         selected = editMode == EditCanvasMode.REDACT,
                         onClick = { editMode = EditCanvasMode.REDACT },
-                        leadingIcon = { Icon(Icons.Rounded.Draw, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        leadingIcon = { Icon(AppIcons.Rounded.Draw, contentDescription = null, modifier = Modifier.size(16.dp)) },
                         label = {
                             Text(if (redactions.isEmpty()) "Redact" else "Redact (${redactions.size})")
                         },
@@ -419,7 +412,7 @@ fun CropImageDialog(
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 quad = DocumentScanner.detectDocumentQuad(bmp)
                             },
-                            leadingIcon = { Icon(Icons.Rounded.AutoFixHigh, contentDescription = null) },
+                            leadingIcon = { Icon(AppIcons.Rounded.AutoFixHigh, contentDescription = null) },
                             label = { Text("Auto Page") },
                         )
                         val ratios = listOf<Pair<String, Float?>>(
@@ -457,7 +450,7 @@ fun CropImageDialog(
                                     redactions = redactions.dropLast(1)
                                 }
                             },
-                            leadingIcon = { Icon(Icons.AutoMirrored.Rounded.Undo, contentDescription = null) },
+                            leadingIcon = { Icon(AppIcons.AutoMirrored.Rounded.Undo, contentDescription = null) },
                             label = { Text("Undo box") },
                         )
                         FilterChip(
@@ -467,7 +460,7 @@ fun CropImageDialog(
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 redactions = emptyList()
                             },
-                            leadingIcon = { Icon(Icons.Rounded.DeleteSweep, contentDescription = null) },
+                            leadingIcon = { Icon(AppIcons.Rounded.DeleteSweep, contentDescription = null) },
                             label = { Text("Clear all") },
                         )
                     }
@@ -489,7 +482,7 @@ fun CropImageDialog(
                             .height(48.dp),
                         shape = RoundedCornerShape(16.dp),
                     ) {
-                        Icon(Icons.AutoMirrored.Rounded.RotateRight, contentDescription = null)
+                        Icon(AppIcons.AutoMirrored.Rounded.RotateRight, contentDescription = null)
                         Spacer(Modifier.width(6.dp))
                         Text("Rotate 90°")
                     }
@@ -504,7 +497,7 @@ fun CropImageDialog(
                         modifier = Modifier.height(48.dp),
                         shape = RoundedCornerShape(16.dp),
                     ) {
-                        Icon(Icons.Rounded.RestartAlt, contentDescription = "Reset")
+                        Icon(AppIcons.Rounded.RestartAlt, contentDescription = "Reset")
                     }
                     Button(
                         onClick = {

@@ -17,21 +17,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.automirrored.rounded.ViewList
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Clear
-import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.Description
-import androidx.compose.material.icons.rounded.DocumentScanner
-import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.FolderCopy
-import androidx.compose.material.icons.rounded.Layers
-import androidx.compose.material.icons.rounded.PhotoLibrary
-import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
-import androidx.compose.material.icons.rounded.ViewAgenda
-import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -181,7 +170,7 @@ fun ProcessedDocsSection(
                     horizontalAlignment = Alignment.Start,
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.FolderCopy,
+                        imageVector = AppIcons.Rounded.FolderCopy,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.size(28.dp),
@@ -279,7 +268,7 @@ fun ProcessedDocsSection(
                                 selected = groupBySource,
                                 onClick = { groupBySource = true },
                                 leadingIcon = {
-                                    Icon(Icons.Rounded.ViewAgenda, contentDescription = null, modifier = Modifier.size(15.dp))
+                                    Icon(AppIcons.Rounded.ViewAgenda, contentDescription = null, modifier = Modifier.size(15.dp))
                                 },
                                 label = { Text("By source") },
                             )
@@ -287,7 +276,7 @@ fun ProcessedDocsSection(
                                 selected = !groupBySource,
                                 onClick = { groupBySource = false },
                                 leadingIcon = {
-                                    Icon(Icons.AutoMirrored.Rounded.ViewList, contentDescription = null, modifier = Modifier.size(15.dp))
+                                    Icon(AppIcons.AutoMirrored.Rounded.ViewList, contentDescription = null, modifier = Modifier.size(15.dp))
                                 },
                                 label = { Text("Latest") },
                             )
@@ -462,7 +451,7 @@ private fun ProcessedDocRow(
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
-                        imageVector = if (record.isPdf) Icons.Rounded.PictureAsPdf else Icons.Rounded.Description,
+                        imageVector = if (record.isPdf) AppIcons.Rounded.PictureAsPdf else AppIcons.Rounded.Description,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -567,7 +556,7 @@ private fun ProcessedDocRow(
                     modifier = Modifier.size(34.dp),
                 ) {
                     Icon(
-                        imageVector = if (record.savedToDownloads) Icons.Rounded.CheckCircle else Icons.Rounded.Download,
+                        imageVector = if (record.savedToDownloads) Icons.Rounded.CheckCircle else AppIcons.Rounded.Download,
                         contentDescription = "Save ${record.outputName}",
                         tint = if (record.savedToDownloads) {
                             MaterialTheme.colorScheme.primary
@@ -583,7 +572,7 @@ private fun ProcessedDocRow(
                 modifier = Modifier.size(34.dp),
             ) {
                 Icon(
-                    Icons.Rounded.DeleteOutline,
+                    AppIcons.Rounded.DeleteOutline,
                     contentDescription = "Remove record",
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(17.dp),
@@ -638,10 +627,10 @@ private fun RecordStatCard(
 }
 
 private fun iconForOrigin(origin: InputOrigin): ImageVector = when (origin) {
-    InputOrigin.SCANNER -> Icons.Rounded.DocumentScanner
-    InputOrigin.GALLERY -> Icons.Rounded.PhotoLibrary
-    InputOrigin.PDF_FILES -> Icons.Rounded.PictureAsPdf
-    InputOrigin.LAN_DROP -> Icons.Rounded.Wifi
+    InputOrigin.SCANNER -> AppIcons.Rounded.DocumentScanner
+    InputOrigin.GALLERY -> AppIcons.Rounded.PhotoLibrary
+    InputOrigin.PDF_FILES -> AppIcons.Rounded.PictureAsPdf
+    InputOrigin.LAN_DROP -> AppIcons.Rounded.Wifi
     InputOrigin.SHARED_APP -> Icons.Rounded.Share
-    InputOrigin.MIXED -> Icons.Rounded.Layers
+    InputOrigin.MIXED -> AppIcons.Rounded.Layers
 }

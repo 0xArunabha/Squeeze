@@ -1,6 +1,7 @@
--keep class com.tom_roush.pdfbox.** { *; }
--keep class com.tom_roush.fontbox.** { *; }
+# PdfBox-Android ships consumer keep rules for SecurityHandler and documentinterchange;
+# suppress desktop AWT / ImageIO / BouncyCastle optional reference warnings.
 -dontwarn com.tom_roush.pdfbox.**
+-dontwarn com.tom_roush.fontbox.**
 -dontwarn org.bouncycastle.**
 -dontwarn javax.imageio.**
 -dontwarn java.awt.**

@@ -21,14 +21,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.CropRotate
-import androidx.compose.material.icons.rounded.DocumentScanner
-import androidx.compose.material.icons.rounded.DragHandle
 import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.PictureAsPdf
-import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -92,7 +86,7 @@ fun EmptyPickerBlock(
                 PickActionTile(
                     title = "Photos",
                     subtitle = "JPG, PNG, WebP",
-                    icon = Icons.Rounded.AddPhotoAlternate,
+                    icon = AppIcons.Rounded.AddPhotoAlternate,
                     containerColor = MaterialTheme.colorScheme.primaryContainer,
                     contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
                     onClick = onPickImages,
@@ -101,7 +95,7 @@ fun EmptyPickerBlock(
                 PickActionTile(
                     title = "PDFs",
                     subtitle = "Shrink, split, OCR",
-                    icon = Icons.Rounded.PictureAsPdf,
+                    icon = AppIcons.Rounded.PictureAsPdf,
                     containerColor = MaterialTheme.colorScheme.surfaceContainer,
                     contentColor = MaterialTheme.colorScheme.onSurface,
                     onClick = onPickPdfs,
@@ -115,7 +109,7 @@ fun EmptyPickerBlock(
                 PickActionTile(
                     title = "Scan Pages",
                     subtitle = "Auto-snap camera",
-                    icon = Icons.Rounded.DocumentScanner,
+                    icon = AppIcons.Rounded.DocumentScanner,
                     containerColor = MaterialTheme.colorScheme.surfaceContainer,
                     contentColor = MaterialTheme.colorScheme.onSurface,
                     onClick = onScanCamera,
@@ -124,7 +118,7 @@ fun EmptyPickerBlock(
                 PickActionTile(
                     title = "LAN Drop",
                     subtitle = "From PC browser",
-                    icon = Icons.Rounded.Wifi,
+                    icon = AppIcons.Rounded.Wifi,
                     containerColor = MaterialTheme.colorScheme.surfaceContainer,
                     contentColor = MaterialTheme.colorScheme.onSurface,
                     onClick = onOpenLanDrop,
@@ -241,14 +235,14 @@ fun QueueFocusBlock(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     SmallIntakePill(
-                        icon = Icons.Rounded.AddPhotoAlternate,
+                        icon = AppIcons.Rounded.AddPhotoAlternate,
                         label = "Photos",
                         enabled = !isProcessing,
                         onClick = onPickImages,
                         modifier = Modifier.weight(1f),
                     )
                     SmallIntakePill(
-                        icon = Icons.Rounded.PictureAsPdf,
+                        icon = AppIcons.Rounded.PictureAsPdf,
                         label = "PDFs",
                         enabled = !isProcessing,
                         onClick = onPickPdfs,
@@ -260,14 +254,14 @@ fun QueueFocusBlock(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     SmallIntakePill(
-                        icon = Icons.Rounded.DocumentScanner,
+                        icon = AppIcons.Rounded.DocumentScanner,
                         label = "Scan Pages",
                         enabled = !isProcessing,
                         onClick = onScanCamera,
                         modifier = Modifier.weight(1f),
                     )
                     SmallIntakePill(
-                        icon = Icons.Rounded.Wifi,
+                        icon = AppIcons.Rounded.Wifi,
                         label = "LAN Drop",
                         enabled = !isProcessing,
                         onClick = onOpenLanDrop,
@@ -366,7 +360,7 @@ fun QueueFocusBlock(
                                 ) {
                                     if (inputs.size > 1) {
                                         Icon(
-                                            Icons.Rounded.DragHandle,
+                                            AppIcons.Rounded.DragHandle,
                                             contentDescription = "Drag to reorder",
                                             tint = if (isDragging) {
                                                 MaterialTheme.colorScheme.primary
@@ -486,7 +480,7 @@ fun QueueFocusBlock(
                                             modifier = Modifier.size(34.dp),
                                         ) {
                                             Icon(
-                                                Icons.Rounded.CropRotate,
+                                                AppIcons.Rounded.CropRotate,
                                                 contentDescription = "Scan, crop or redact",
                                                 tint = if (hasEdits) {
                                                     MaterialTheme.colorScheme.primary

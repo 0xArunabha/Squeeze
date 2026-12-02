@@ -21,6 +21,8 @@ import androidx.exifinterface.media.ExifInterface
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.util.UUID
+import java.util.concurrent.CancellationException
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -94,6 +96,7 @@ data class BatchSummary(
     val errors: List<String>,
     val totalInputBytes: Long,
     val totalOutputBytes: Long,
+    val warnings: List<String> = emptyList(),
 ) {
     val savedBytes: Long
         get() = if (items.isEmpty()) 0L else totalInputBytes - totalOutputBytes
@@ -155,7 +158,8 @@ object SqueezeEngine {
             filter != ScanFilter.NONE ||
             firstImage.redactions.isNotEmpty() ||
             config.watermarkText.isNotBlank()
-        val converting = effectiveTarget != sourceTarget && config.target != OutputTarget.PDF
+        val converting = (effectiveTarget != sourceTarget || (effectiveTarget == OutputTarget.JPG && !isActuallyJpeg(firstImage))) &&
+            config.target != OutputTarget.PDF
 
         val bmp = decodeTransformedBitmap(
             file = firstImage.stagedFile,
@@ -274,7 +278,11 @@ object SqueezeEngine {
                     totalEst
                 }
             }
-        } catch (_: Throwable) {
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Error) {
+            throw err
+        } catch (_: Exception) {
             null
         } finally {
             unlockedTemp?.let { runCatching { it.delete() } }
@@ -308,7 +316,11 @@ object SqueezeEngine {
                             if (renderer.pageCount > 0) renderPdfPage(renderer, 0, 1400) else null
                         }
                     }
-                } catch (_: Throwable) {
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Error) {
+                    throw err
+                } catch (_: Exception) {
                     null
                 } finally {
                     unlockedTemp?.let { runCatching { it.delete() } }
@@ -331,100 +343,147 @@ object SqueezeEngine {
         context: Context,
         inputs: List<InputItem>,
         config: SqueezeConfig,
+        isCancelled: () -> Boolean = { false },
         onProgress: (completed: Int, total: Int, label: String) -> Unit,
     ): BatchSummary {
-        val outDir = File(context.cacheDir, "outputs").apply {
-            deleteRecursively()
-            mkdirs()
-        }
+        if (isCancelled()) throw CancellationException("Batch cancelled")
+        val runId = "run_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
+        val outDir = File(context.cacheDir, "outputs/$runId").apply { mkdirs() }
 
         val results = mutableListOf<SqueezeResultItem>()
         val errors = mutableListOf<String>()
+        val ocrWarnings = mutableListOf<String>()
+        val ocrSession = if (config.searchablePdf) OcrProcessor.openSession() else null
 
-        if (config.target == OutputTarget.PDF) {
-            onProgress(0, inputs.size, "Building PDF...")
-            try {
-                val rawStem = config.customPdfName.trim().removeSuffix(".pdf").ifBlank {
-                    if (inputs.size == 1) {
-                        applyMinSuffix(inputs.first().name.substringBeforeLast('.'), config.appendMinSuffix)
-                    } else {
-                        "squeezed_bundle"
-                    }
-                }
-                val safeStem = rawStem.replace(Regex("[^A-Za-z0-9._ -]"), "_").ifBlank { "squeezed_bundle" }
-                val totalIn = inputs.sumOf { it.sizeBytes }
-                if (config.pdfSplitMode == PdfSplitMode.UNDER_CAP) {
-                    val maxCap = config.targetMaxBytes ?: 2_000_000L
-                    val tmpMerged = uniqueFile(outDir, "_merge_tmp_${System.currentTimeMillis()}.pdf")
-                    try {
-                        val intermediateConfig = config.copy(
-                            targetMaxBytes = null,
-                            outputPdfPassword = "",
-                            watermarkText = "",
-                        )
-                        buildCombinedPdf(context, inputs, tmpMerged, intermediateConfig)
-                        val splitItems = PdfBoxOptimizer.splitPdfUnderBudget(
-                            context = context,
-                            srcFile = tmpMerged,
-                            password = null,
-                            outputPassword = config.outputPdfPassword.takeIf { it.isNotEmpty() },
-                            stem = safeStem,
-                            pageRangeSpec = "",
-                            maxDim = config.maxDim,
-                            quality = config.quality,
-                            maxChunkBytes = maxCap,
-                            watermarkText = config.watermarkText,
-                            alreadyOptimized = true,
-                            outDir = outDir,
-                        ).mapIndexed { idx, part ->
-                            part.copy(inputBytes = if (idx == 0) totalIn else 0L)
-                        }
-                        results.addAll(splitItems)
-                    } finally {
-                        runCatching { tmpMerged.delete() }
-                    }
-                } else {
-                    val outFile = uniqueFile(outDir, "$safeStem.pdf")
-                    val result = buildCombinedPdf(context, inputs, outFile, config)
-                    results.add(result)
-                }
-            } catch (t: Throwable) {
-                errors.add("PDF merge: ${t.message ?: t.javaClass.simpleName}")
-            }
-            val batchOrigin = InputOriginResolver.resolveOrigin(inputs)
-            val batchDetail = InputOriginResolver.resolveDetail(inputs, batchOrigin)
-            val sourceNames = inputs.map { it.name }
-            for (i in results.indices) {
-                results[i] = results[i].copy(
-                    origin = batchOrigin,
-                    originDetail = batchDetail,
-                    sourceNames = sourceNames,
-                )
-            }
-            onProgress(inputs.size, inputs.size, "Done")
-        } else {
-            inputs.forEachIndexed { index, item ->
-                onProgress(index, inputs.size, item.name)
+        try {
+            if (config.target == OutputTarget.PDF) {
+                onProgress(0, inputs.size, "Building PDF...")
                 try {
-                    val itemDetail = item.originDetail.ifBlank { item.origin.emptyBadge }
-                    val produced = when (item.kind) {
-                        InputKind.IMAGE -> listOf(processImageItem(item, outDir, config))
-                        InputKind.PDF -> processPdfItem(context, item, outDir, config)
+                    if (isCancelled()) throw CancellationException("Batch cancelled")
+                    val rawStem = config.customPdfName.trim().removeSuffix(".pdf").ifBlank {
+                        if (inputs.size == 1) {
+                            applyMinSuffix(
+                                safeStemFromName(inputs.first().name, "document"),
+                                config.appendMinSuffix,
+                            )
+                        } else {
+                            "squeezed_bundle"
+                        }
                     }
-                    produced.forEach { out ->
-                        results.add(
-                            out.copy(
-                                origin = item.origin,
-                                originDetail = itemDetail,
-                                sourceNames = listOf(item.name),
-                            ),
+                    val safeStem = safeStemFromName(rawStem, "squeezed_bundle")
+                    val totalIn = inputs.sumOf { it.sizeBytes }
+                    if (config.pdfSplitMode == PdfSplitMode.UNDER_CAP) {
+                        val maxCap = config.targetMaxBytes ?: 2_000_000L
+                        val tmpMerged = uniqueFile(outDir, "_merge_tmp_${System.currentTimeMillis()}.pdf")
+                        try {
+                            val intermediateConfig = config.copy(
+                                targetMaxBytes = null,
+                                outputPdfPassword = "",
+                                watermarkText = "",
+                            )
+                            buildCombinedPdf(
+                                context = context,
+                                inputs = inputs,
+                                dest = tmpMerged,
+                                config = intermediateConfig,
+                                ocrSession = ocrSession,
+                                warnings = ocrWarnings,
+                                isCancelled = isCancelled,
+                            )
+                            val splitItems = PdfBoxOptimizer.splitPdfUnderBudget(
+                                context = context,
+                                srcFile = tmpMerged,
+                                password = null,
+                                outputPassword = config.outputPdfPassword.takeIf { it.isNotEmpty() },
+                                stem = safeStem,
+                                pageRangeSpec = "",
+                                maxDim = config.maxDim,
+                                quality = config.quality,
+                                maxChunkBytes = maxCap,
+                                watermarkText = config.watermarkText,
+                                alreadyOptimized = true,
+                                outDir = outDir,
+                                isCancelled = isCancelled,
+                            ).mapIndexed { idx, part ->
+                                part.copy(inputBytes = if (idx == 0) totalIn else 0L)
+                            }
+                            results.addAll(splitItems)
+                        } finally {
+                            runCatching { tmpMerged.delete() }
+                        }
+                    } else {
+                        val outFile = uniqueFile(outDir, "$safeStem.pdf")
+                        val result = buildCombinedPdf(
+                            context = context,
+                            inputs = inputs,
+                            dest = outFile,
+                            config = config,
+                            ocrSession = ocrSession,
+                            warnings = ocrWarnings,
+                            isCancelled = isCancelled,
                         )
+                        results.add(result)
                     }
-                } catch (t: Throwable) {
-                    errors.add("${item.name}: ${t.message ?: t.javaClass.simpleName}")
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Error) {
+                    throw err
+                } catch (ex: Exception) {
+                    errors.add("PDF merge: ${ex.message ?: ex.javaClass.simpleName}")
                 }
+                val batchOrigin = InputOriginResolver.resolveOrigin(inputs)
+                val batchDetail = InputOriginResolver.resolveDetail(inputs, batchOrigin)
+                val sourceNames = inputs.map { it.name }
+                for (i in results.indices) {
+                    results[i] = results[i].copy(
+                        origin = batchOrigin,
+                        originDetail = batchDetail,
+                        sourceNames = sourceNames,
+                    )
+                }
+                onProgress(inputs.size, inputs.size, "Done")
+            } else {
+                inputs.forEachIndexed { index, item ->
+                    if (isCancelled()) throw CancellationException("Batch cancelled")
+                    onProgress(index, inputs.size, item.name)
+                    try {
+                        val itemDetail = item.originDetail.ifBlank { item.origin.emptyBadge }
+                        val produced = when (item.kind) {
+                            InputKind.IMAGE -> listOf(processImageItem(item, outDir, config, isCancelled))
+                            InputKind.PDF -> processPdfItem(
+                                context = context,
+                                item = item,
+                                outDir = outDir,
+                                config = config,
+                                ocrSession = ocrSession,
+                                warnings = ocrWarnings,
+                                isCancelled = isCancelled,
+                            )
+                        }
+                        produced.forEach { out ->
+                            results.add(
+                                out.copy(
+                                    origin = item.origin,
+                                    originDetail = itemDetail,
+                                    sourceNames = listOf(item.name),
+                                ),
+                            )
+                        }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (err: Error) {
+                        throw err
+                    } catch (ex: Exception) {
+                        errors.add("${item.name}: ${ex.message ?: ex.javaClass.simpleName}")
+                    }
+                }
+                onProgress(inputs.size, inputs.size, "Done")
             }
-            onProgress(inputs.size, inputs.size, "Done")
+        } catch (ce: CancellationException) {
+            runCatching { outDir.deleteRecursively() }
+            throw ce
+        } finally {
+            ocrSession?.close()
         }
 
         val effectiveInputBytes = if (results.isEmpty()) {
@@ -438,6 +497,7 @@ object SqueezeEngine {
             errors = errors,
             totalInputBytes = effectiveInputBytes,
             totalOutputBytes = results.sumOf { it.outputBytes },
+            warnings = ocrWarnings.distinct(),
         )
     }
 
@@ -448,10 +508,12 @@ object SqueezeEngine {
         item: InputItem,
         outDir: File,
         config: SqueezeConfig,
+        isCancelled: () -> Boolean = { false },
     ): SqueezeResultItem {
+        if (isCancelled()) throw CancellationException("Batch cancelled")
         val sourceTarget = inferImageTarget(item)
         val target = if (config.target == OutputTarget.AUTO) sourceTarget else config.target
-        val converting = target != sourceTarget
+        val converting = target != sourceTarget || (target == OutputTarget.JPG && !isActuallyJpeg(item))
         val filter = effectiveFilterFor(item, config)
         val hasEdits = item.rotationDegrees != 0 ||
             !item.cropQuad.isFullFrame() ||
@@ -460,7 +522,7 @@ object SqueezeEngine {
             config.watermarkText.isNotBlank()
         val ext = extensionFor(target)
         val mime = mimeFor(target)
-        val stem = applyMinSuffix(item.name.substringBeforeLast('.'), config.appendMinSuffix)
+        val stem = applyMinSuffix(safeStemFromName(item.name, "image"), config.appendMinSuffix)
         val dest = uniqueFile(outDir, "$stem.$ext")
 
         val trueInputSize = item.stagedFile.length()
@@ -475,7 +537,7 @@ object SqueezeEngine {
 
         val watermarked = applyWatermarkToBitmapIfNeeded(decoded, config.watermarkText)
         try {
-            val (encodedBytes, note) = encodeImageWithConfig(watermarked, target, config)
+            val (encodedBytes, note) = encodeImageWithConfig(watermarked, target, config, isCancelled)
             if (!converting && !hasEdits && encodedBytes.size.toLong() >= trueInputSize) {
                 item.stagedFile.copyTo(dest, overwrite = true)
                 return SqueezeResultItem(
@@ -536,8 +598,12 @@ object SqueezeEngine {
         item: InputItem,
         outDir: File,
         config: SqueezeConfig,
+        ocrSession: OcrSession? = null,
+        warnings: MutableList<String>? = null,
+        isCancelled: () -> Boolean = { false },
     ): List<SqueezeResultItem> {
-        val stem = applyMinSuffix(item.name.substringBeforeLast('.'), config.appendMinSuffix)
+        if (isCancelled()) throw CancellationException("Batch cancelled")
+        val stem = applyMinSuffix(safeStemFromName(item.name, "document"), config.appendMinSuffix)
         val outPwd = config.outputPdfPassword.takeIf { it.isNotEmpty() }
         if (config.target == OutputTarget.AUTO) {
             if (config.pdfSplitMode == PdfSplitMode.PER_PAGE && !config.flattenPdf) {
@@ -552,6 +618,7 @@ object SqueezeEngine {
                     quality = config.quality,
                     watermarkText = config.watermarkText,
                     outDir = outDir,
+                    isCancelled = isCancelled,
                 )
             }
             if (config.pdfSplitMode == PdfSplitMode.UNDER_CAP && !config.flattenPdf) {
@@ -567,10 +634,21 @@ object SqueezeEngine {
                     maxChunkBytes = config.targetMaxBytes ?: 2_000_000L,
                     watermarkText = config.watermarkText,
                     outDir = outDir,
+                    isCancelled = isCancelled,
                 )
             }
             val dest = uniqueFile(outDir, "$stem.pdf")
-            return listOf(buildCombinedPdf(context, listOf(item), dest, config))
+            return listOf(
+                buildCombinedPdf(
+                    context = context,
+                    inputs = listOf(item),
+                    dest = dest,
+                    config = config,
+                    ocrSession = ocrSession,
+                    warnings = warnings,
+                    isCancelled = isCancelled,
+                ),
+            )
         }
 
         // Export selected PDF pages to chosen image format (JPG / WebP / PNG)
@@ -591,6 +669,7 @@ object SqueezeEngine {
                     val selected = PageRangeParser.parse(config.pageRangeSpec, total)
                     val pad = max(3, total.toString().length)
                     selected.forEachIndexed { pos, pageIdx ->
+                        if (isCancelled()) throw CancellationException("Batch cancelled")
                         val rendered = renderPdfPage(renderer, pageIdx, config.maxDim ?: 1600)
                         val filtered = if (config.globalScanFilter != ScanFilter.NONE) {
                             DocumentScanner.applyScanFilter(rendered, config.globalScanFilter).also {
@@ -605,7 +684,7 @@ object SqueezeEngine {
                         try {
                             val pageName = "${stem}_p${(pageIdx + 1).toString().padStart(pad, '0')}.$ext"
                             val dest = uniqueFile(outDir, pageName)
-                            val (bytes, note) = encodeImageWithConfig(bitmap, config.target, config)
+                            val (bytes, note) = encodeImageWithConfig(bitmap, config.target, config, isCancelled)
                             dest.writeBytes(bytes)
                             results.add(
                                 SqueezeResultItem(
@@ -635,7 +714,11 @@ object SqueezeEngine {
         inputs: List<InputItem>,
         dest: File,
         config: SqueezeConfig,
+        ocrSession: OcrSession? = null,
+        warnings: MutableList<String>? = null,
+        isCancelled: () -> Boolean = { false },
     ): SqueezeResultItem {
+        if (isCancelled()) throw CancellationException("Batch cancelled")
         val singlePdf = inputs.size == 1 && inputs.first().kind == InputKind.PDF
         val totalInputBytes = inputs.sumOf { it.sizeBytes }
         val hasPageFilter = config.pageRangeSpec.isNotBlank()
@@ -660,6 +743,9 @@ object SqueezeEngine {
                     targetMaxBytes = config.targetMaxBytes,
                     searchablePdf = config.searchablePdf,
                     watermarkText = config.watermarkText,
+                    ocrSession = ocrSession,
+                    warnings = warnings,
+                    isCancelled = isCancelled,
                 )
             } else {
                 PdfBoxOptimizer.mergePreservingPdfText(
@@ -672,7 +758,11 @@ object SqueezeEngine {
                     targetMaxBytes = config.targetMaxBytes,
                     searchablePdf = config.searchablePdf,
                     watermarkText = config.watermarkText,
+                    ocrSession = ocrSession,
+                    warnings = warnings,
+                    isCancelled = isCancelled,
                     decodeImageForPdf = { item, maxDim ->
+                        if (isCancelled()) throw CancellationException("Batch cancelled")
                         decodeTransformedBitmap(
                             item.stagedFile,
                             maxDim,
@@ -692,7 +782,14 @@ object SqueezeEngine {
                 append("text-safe, q=${config.quality}")
             }
         } else {
-            val (rawRasterPdf, rasterNote) = buildFlattenedPdfWithBudget(context, inputs, config)
+            val (rawRasterPdf, rasterNote) = buildFlattenedPdfWithBudget(
+                context = context,
+                inputs = inputs,
+                config = config,
+                ocrSession = ocrSession,
+                warnings = warnings,
+                isCancelled = isCancelled,
+            )
             finalBytes = if (outPwd != null) {
                 PdfBoxOptimizer.protectPdfBytes(context, rawRasterPdf, outPwd)
             } else {
@@ -737,15 +834,26 @@ object SqueezeEngine {
         context: Context,
         inputs: List<InputItem>,
         config: SqueezeConfig,
+        ocrSession: OcrSession? = null,
+        warnings: MutableList<String>? = null,
+        isCancelled: () -> Boolean = { false },
     ): Pair<ByteArray, String> {
+        if (isCancelled()) throw CancellationException("Batch cancelled")
         val baseDim = config.maxDim ?: 1600
         val budget = config.targetMaxBytes
 
         // Run OCR once on full-resolution/baseDim pages so quality search never repeats ML Kit calls
         val ocrWordsPerPage: List<List<OcrWordBox>>? = if (config.searchablePdf) {
-            val ocrBitmaps = prepareRasterBitmaps(context, inputs, config, baseDim)
+            val ocrBitmaps = prepareRasterBitmaps(context, inputs, config, baseDim, isCancelled)
             try {
-                ocrBitmaps.map { bmp -> OcrProcessor.recognizeBitmapBlocking(bmp).words }
+                ocrBitmaps.mapIndexed { idx, bmp ->
+                    if (isCancelled()) throw CancellationException("Batch cancelled")
+                    val ocr = OcrProcessor.recognizeBitmapBlocking(bmp, ocrSession, isCancelled)
+                    if (ocr.failed) {
+                        warnings?.add("OCR skipped on page ${idx + 1}")
+                    }
+                    ocr.words
+                }
             } finally {
                 ocrBitmaps.forEach { it.recycle() }
             }
@@ -761,6 +869,7 @@ object SqueezeEngine {
                 maxDim = baseDim,
                 quality = config.quality,
                 ocrWordsPerPage = ocrWordsPerPage,
+                isCancelled = isCancelled,
             )
             return bytes to "max ${baseDim}px, q=${config.quality}"
         }
@@ -773,10 +882,13 @@ object SqueezeEngine {
         var bestNote = ""
 
         for (dimCap in dimSteps) {
-            val pageBitmaps = prepareRasterBitmaps(context, inputs, config, dimCap)
+            if (isCancelled()) throw CancellationException("Batch cancelled")
+            val pageBitmaps = prepareRasterBitmaps(context, inputs, config, dimCap, isCancelled)
             try {
                 fun encodeDoc(q: Int): ByteArray {
+                    if (isCancelled()) throw CancellationException("Batch cancelled")
                     val jpegPages = pageBitmaps.mapIndexed { idx, bmp ->
+                        if (isCancelled()) throw CancellationException("Batch cancelled")
                         encodePageAsJpeg(bmp, q, ocrWordsPerPage?.getOrNull(idx).orEmpty())
                     }
                     return PdfJpegWriter.write(jpegPages, watermarkText = config.watermarkText)
@@ -807,6 +919,7 @@ object SqueezeEngine {
                     minQ = 22,
                     maxQ = (maxQ - 1).coerceAtLeast(22),
                     encode = ::encodeDoc,
+                    isCancelled = isCancelled,
                 )
                 if (fit.payload.size < bestBytes.size) {
                     bestBytes = fit.payload
@@ -827,11 +940,13 @@ object SqueezeEngine {
         inputs: List<InputItem>,
         config: SqueezeConfig,
         maxDim: Int,
+        isCancelled: () -> Boolean = { false },
     ): List<Bitmap> {
         val bitmaps = mutableListOf<Bitmap>()
         val tempFiles = mutableListOf<File>()
         try {
             for (item in inputs) {
+                if (isCancelled()) throw CancellationException("Batch cancelled")
                 when (item.kind) {
                     InputKind.IMAGE -> {
                         val raw = decodeTransformedBitmap(
@@ -858,6 +973,7 @@ object SqueezeEngine {
                             PdfRenderer(pfd).use { renderer ->
                                 val selected = PageRangeParser.parse(config.pageRangeSpec, renderer.pageCount)
                                 for (idx in selected) {
+                                    if (isCancelled()) throw CancellationException("Batch cancelled")
                                     val rendered = renderPdfPage(renderer, idx, maxDim)
                                     val filtered = if (config.globalScanFilter != ScanFilter.NONE) {
                                         DocumentScanner.applyScanFilter(rendered, config.globalScanFilter).also {
@@ -889,10 +1005,12 @@ object SqueezeEngine {
         maxDim: Int,
         quality: Int,
         ocrWordsPerPage: List<List<OcrWordBox>>? = null,
+        isCancelled: () -> Boolean = { false },
     ): ByteArray {
-        val pageBitmaps = prepareRasterBitmaps(context, inputs, config, maxDim)
+        val pageBitmaps = prepareRasterBitmaps(context, inputs, config, maxDim, isCancelled)
         return try {
             val jpegPages = pageBitmaps.mapIndexed { idx, bmp ->
+                if (isCancelled()) throw CancellationException("Batch cancelled")
                 encodePageAsJpeg(bmp, quality, ocrWordsPerPage?.getOrNull(idx).orEmpty())
             }
             PdfJpegWriter.write(jpegPages, watermarkText = config.watermarkText)
@@ -938,7 +1056,9 @@ object SqueezeEngine {
         src: Bitmap,
         target: OutputTarget,
         config: SqueezeConfig,
+        isCancelled: () -> Boolean = { false },
     ): Pair<ByteArray, String> {
+        if (isCancelled()) throw CancellationException("Batch cancelled")
         val budget = config.targetMaxBytes
         if (budget == null) {
             val scaled = scaleBitmapIfNeeded(src, config.maxDim, 1.0f)
@@ -958,15 +1078,16 @@ object SqueezeEngine {
         var fallbackBytes = ByteArray(0)
         var fallbackNote = ""
         for (scale in SCALE_ATTEMPTS) {
+            if (isCancelled()) throw CancellationException("Batch cancelled")
             val scaled = scaleBitmapIfNeeded(src, config.maxDim, scale)
             try {
                 val fit = SizeUtils.fitQualityWithinBudget(
                     maxBytes = budget,
                     minQ = 20,
                     maxQ = config.quality.coerceIn(25, 95),
-                ) { q ->
-                    compressBitmap(scaled, target, q)
-                }
+                    encode = { q -> compressBitmap(scaled, target, q) },
+                    isCancelled = isCancelled,
+                )
                 fallbackBytes = fit.payload
                 fallbackNote = if (scale == 1.0f) {
                     "q=${fit.quality}"
@@ -1167,6 +1288,24 @@ object SqueezeEngine {
         return "${stem}_min"
     }
 
+    private fun safeStemFromName(name: String, fallback: String): String =
+        InputStaging.sanitizeFileName(name.substringBeforeLast('.', name), fallback)
+            .substringBeforeLast('.', "")
+            .ifBlank { InputStaging.sanitizeFileName(name, fallback).substringBeforeLast('.') }
+            .ifBlank { fallback }
+
+    private fun isActuallyJpeg(item: InputItem): Boolean {
+        val lower = item.name.lowercase()
+        val mime = item.mimeType.lowercase()
+        return mime == "image/jpeg" || mime == "image/jpg" ||
+            lower.endsWith(".jpg") || lower.endsWith(".jpeg")
+    }
+
+    internal fun isConvertingToTarget(item: InputItem, target: OutputTarget): Boolean {
+        val resolved = if (target == OutputTarget.AUTO) inferImageTarget(item) else target
+        return resolved != inferImageTarget(item) || (resolved == OutputTarget.JPG && !isActuallyJpeg(item))
+    }
+
     private fun inferImageTarget(item: InputItem): OutputTarget {
         val lower = item.name.lowercase()
         return when {
@@ -1190,15 +1329,23 @@ object SqueezeEngine {
         OutputTarget.PDF -> "application/pdf"
     }
 
-    private fun uniqueFile(dir: File, filename: String): File {
-        val candidate = File(dir, filename)
-        if (!candidate.exists()) return candidate
-        val stem = filename.substringBeforeLast('.')
-        val ext = filename.substringAfterLast('.', "")
+    internal fun uniqueFile(dir: File, filename: String): File {
+        val baseDir = dir.canonicalFile
+        val cleanName = InputStaging.sanitizeFileName(filename, "output")
+        val initial = File(baseDir, cleanName).canonicalFile
+        require(initial.toPath().startsWith(baseDir.toPath())) {
+            "Output path escapes target directory: $filename"
+        }
+        if (!initial.exists()) return initial
+        val stem = cleanName.substringBeforeLast('.')
+        val ext = cleanName.substringAfterLast('.', "")
         var counter = 2
         while (true) {
-            val name = if (ext.isEmpty()) "${stem}_$counter" else "${stem}_$counter.$ext"
-            val next = File(dir, name)
+            val nextName = if (ext.isEmpty()) "${stem}_$counter" else "${stem}_$counter.$ext"
+            val next = File(baseDir, nextName).canonicalFile
+            require(next.toPath().startsWith(baseDir.toPath())) {
+                "Output path escapes target directory: $nextName"
+            }
             if (!next.exists()) return next
             counter++
         }
@@ -1326,5 +1473,360 @@ object SqueezeEngine {
             }
             return true
         }
+    }
+
+    fun runPdfTool(
+        context: Context,
+        toolKind: PdfToolKind,
+        request: PdfToolRequest,
+        isCancelled: () -> Boolean = { false },
+        onProgress: (completed: Int, total: Int, label: String) -> Unit = { _, _, _ -> },
+    ): BatchSummary {
+        if (isCancelled()) throw CancellationException("Batch cancelled")
+        val runId = "run_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
+        val outDir = File(context.cacheDir, "outputs/$runId").apply { mkdirs() }
+
+        val toolInputs = when (request) {
+            is PdfToolRequest.Organize -> listOf(request.input)
+            is PdfToolRequest.Merge -> request.inputs
+            is PdfToolRequest.Split -> listOf(request.input)
+            is PdfToolRequest.AddPageNumbers -> listOf(request.input)
+            is PdfToolRequest.StampSignature -> listOf(request.input)
+            is PdfToolRequest.Watermark -> listOf(request.input)
+            is PdfToolRequest.Protect -> listOf(request.input)
+            is PdfToolRequest.Unlock -> listOf(request.input)
+            is PdfToolRequest.PdfToImages -> listOf(request.input)
+        }
+        val totalIn = toolInputs.sumOf { it.sizeBytes }
+        val results = mutableListOf<SqueezeResultItem>()
+        val errors = mutableListOf<String>()
+
+        onProgress(0, toolInputs.size.coerceAtLeast(1), toolKind.title)
+        try {
+            when (request) {
+                is PdfToolRequest.Organize -> {
+                    val stem = safeStemFromName(
+                        request.outputName.ifBlank { "${request.input.name.substringBeforeLast('.')}_organized" },
+                        "organized",
+                    )
+                    val outFile = uniqueFile(outDir, "$stem.pdf")
+                    PdfBoxOptimizer.organizePdf(
+                        context = context,
+                        srcFile = request.input.stagedFile,
+                        password = request.input.pdfPassword,
+                        outputPassword = request.outputPassword.takeIf { it.isNotEmpty() },
+                        edits = request.edits,
+                        watermarkText = request.watermarkText,
+                        pageNumbers = request.pageNumbers,
+                        outFile = outFile,
+                        isCancelled = isCancelled,
+                    )
+                    val rotatedCount = request.edits.count { PdfGeometryHelper.normalizeRotation(it.extraRotationDegrees) != 0 }
+                    val note = buildString {
+                        append("${request.edits.size} pages")
+                        if (rotatedCount > 0) append(", $rotatedCount rotated")
+                        if (request.pageNumbers != null) append(", numbered")
+                        if (request.watermarkText.isNotBlank()) append(", watermarked")
+                        if (request.outputPassword.isNotEmpty()) append(", protected")
+                    }
+                    results.add(
+                        SqueezeResultItem(
+                            outputFile = outFile,
+                            displayName = outFile.name,
+                            mimeType = "application/pdf",
+                            inputBytes = totalIn,
+                            outputBytes = outFile.length(),
+                            note = note,
+                        ),
+                    )
+                }
+
+                is PdfToolRequest.Merge -> {
+                    val stem = safeStemFromName(
+                        request.outputName.ifBlank { "merged_${request.inputs.size}_files" },
+                        "merged_bundle",
+                    )
+                    val outFile = uniqueFile(outDir, "$stem.pdf")
+                    val bytes = PdfBoxOptimizer.mergePreservingPdfText(
+                        context = context,
+                        inputs = request.inputs,
+                        outputPassword = request.outputPassword.takeIf { it.isNotEmpty() },
+                        pageRangeSpec = "",
+                        maxDim = null,
+                        quality = 92,
+                        targetMaxBytes = null,
+                        searchablePdf = false,
+                        watermarkText = request.watermarkText,
+                        compressImages = false,
+                        isCancelled = isCancelled,
+                    ) { item, maxDim ->
+                        if (isCancelled()) throw CancellationException("Batch cancelled")
+                        decodeTransformedBitmap(
+                            file = item.stagedFile,
+                            maxDim = maxDim,
+                            userRotationDegrees = item.rotationDegrees,
+                            cropQuad = item.cropQuad,
+                            scanFilter = item.scanFilter,
+                            redactions = item.redactions,
+                        ) ?: error("Could not decode ${item.name}")
+                    }
+                    outFile.writeBytes(bytes)
+                    results.add(
+                        SqueezeResultItem(
+                            outputFile = outFile,
+                            displayName = outFile.name,
+                            mimeType = "application/pdf",
+                            inputBytes = totalIn,
+                            outputBytes = outFile.length(),
+                            note = buildString {
+                                append("merged ${request.inputs.size} items")
+                                if (request.watermarkText.isNotBlank()) append(", watermarked")
+                                if (request.outputPassword.isNotEmpty()) append(", protected")
+                            },
+                        ),
+                    )
+                }
+
+                is PdfToolRequest.Split -> {
+                    val stem = safeStemFromName(request.input.name, "document")
+                    val outPwd = request.outputPassword.takeIf { it.isNotEmpty() }
+                    when (request.mode) {
+                        PdfSplitMode.PER_PAGE -> {
+                            results.addAll(
+                                PdfBoxOptimizer.splitPdf(
+                                    context = context,
+                                    srcFile = request.input.stagedFile,
+                                    password = request.input.pdfPassword,
+                                    outputPassword = outPwd,
+                                    stem = stem,
+                                    pageRangeSpec = request.pageRangeSpec,
+                                    maxDim = null,
+                                    quality = 90,
+                                    watermarkText = request.watermarkText,
+                                    outDir = outDir,
+                                    preserveOriginalQuality = true,
+                                    isCancelled = isCancelled,
+                                ),
+                            )
+                        }
+
+                        PdfSplitMode.UNDER_CAP -> {
+                            results.addAll(
+                                PdfBoxOptimizer.splitPdfUnderBudget(
+                                    context = context,
+                                    srcFile = request.input.stagedFile,
+                                    password = request.input.pdfPassword,
+                                    outputPassword = outPwd,
+                                    stem = stem,
+                                    pageRangeSpec = request.pageRangeSpec,
+                                    maxDim = null,
+                                    quality = 90,
+                                    maxChunkBytes = request.maxChunkBytes,
+                                    watermarkText = request.watermarkText,
+                                    outDir = outDir,
+                                    preserveOriginalQuality = true,
+                                    isCancelled = isCancelled,
+                                ),
+                            )
+                        }
+
+                        PdfSplitMode.OFF -> {
+                            val totalPages = PdfBoxOptimizer.countPages(
+                                context,
+                                request.input.stagedFile,
+                                request.input.pdfPassword,
+                            )
+                            val edits = PageRangeParser.parse(request.pageRangeSpec, totalPages)
+                                .map { PdfPageEdit(it) }
+                            val outFile = uniqueFile(outDir, "${stem}_extract.pdf")
+                            PdfBoxOptimizer.organizePdf(
+                                context = context,
+                                srcFile = request.input.stagedFile,
+                                password = request.input.pdfPassword,
+                                outputPassword = outPwd,
+                                edits = edits,
+                                watermarkText = request.watermarkText,
+                                outFile = outFile,
+                                isCancelled = isCancelled,
+                            )
+                            results.add(
+                                SqueezeResultItem(
+                                    outputFile = outFile,
+                                    displayName = outFile.name,
+                                    mimeType = "application/pdf",
+                                    inputBytes = totalIn,
+                                    outputBytes = outFile.length(),
+                                    note = "extracted ${edits.size} pages",
+                                ),
+                            )
+                        }
+                    }
+                }
+
+                is PdfToolRequest.AddPageNumbers -> {
+                    val stem = safeStemFromName(request.input.name, "document")
+                    val outFile = uniqueFile(outDir, "${stem}_numbered.pdf")
+                    PdfBoxOptimizer.addPageNumbersPdf(
+                        context = context,
+                        srcFile = request.input.stagedFile,
+                        password = request.input.pdfPassword,
+                        outputPassword = request.outputPassword.takeIf { it.isNotEmpty() },
+                        config = request.config,
+                        pageRangeSpec = request.pageRangeSpec,
+                        outFile = outFile,
+                        isCancelled = isCancelled,
+                    )
+                    results.add(
+                        SqueezeResultItem(
+                            outputFile = outFile,
+                            displayName = outFile.name,
+                            mimeType = "application/pdf",
+                            inputBytes = totalIn,
+                            outputBytes = outFile.length(),
+                            note = "${request.config.position.label}, ${request.config.format.label}",
+                        ),
+                    )
+                }
+
+                is PdfToolRequest.StampSignature -> {
+                    val stem = safeStemFromName(request.input.name, "document")
+                    val outFile = uniqueFile(outDir, "${stem}_signed.pdf")
+                    PdfBoxOptimizer.stampSignaturePdf(
+                        context = context,
+                        srcFile = request.input.stagedFile,
+                        password = request.input.pdfPassword,
+                        outputPassword = request.outputPassword.takeIf { it.isNotEmpty() },
+                        stamp = request.stamp,
+                        outFile = outFile,
+                        isCancelled = isCancelled,
+                    )
+                    val targetNote = request.stamp.pageIndices?.let { "${it.size} page(s)" } ?: "all pages"
+                    results.add(
+                        SqueezeResultItem(
+                            outputFile = outFile,
+                            displayName = outFile.name,
+                            mimeType = "application/pdf",
+                            inputBytes = totalIn,
+                            outputBytes = outFile.length(),
+                            note = "signed ($targetNote)",
+                        ),
+                    )
+                }
+
+                is PdfToolRequest.Watermark -> {
+                    val stem = safeStemFromName(request.input.name, "document")
+                    val outFile = uniqueFile(outDir, "${stem}_watermarked.pdf")
+                    PdfBoxOptimizer.watermarkPdf(
+                        context = context,
+                        srcFile = request.input.stagedFile,
+                        password = request.input.pdfPassword,
+                        outputPassword = request.outputPassword.takeIf { it.isNotEmpty() },
+                        watermarkText = request.watermarkText,
+                        pageRangeSpec = request.pageRangeSpec,
+                        outFile = outFile,
+                        isCancelled = isCancelled,
+                    )
+                    results.add(
+                        SqueezeResultItem(
+                            outputFile = outFile,
+                            displayName = outFile.name,
+                            mimeType = "application/pdf",
+                            inputBytes = totalIn,
+                            outputBytes = outFile.length(),
+                            note = "watermark: ${request.watermarkText.trim().take(24)}",
+                        ),
+                    )
+                }
+
+                is PdfToolRequest.Protect -> {
+                    val stem = safeStemFromName(request.input.name, "document")
+                    val outFile = uniqueFile(outDir, "${stem}_protected.pdf")
+                    PdfBoxOptimizer.protectPdf(
+                        context = context,
+                        srcFile = request.input.stagedFile,
+                        sourcePassword = request.input.pdfPassword,
+                        outputPassword = request.outputPassword,
+                        outFile = outFile,
+                    )
+                    results.add(
+                        SqueezeResultItem(
+                            outputFile = outFile,
+                            displayName = outFile.name,
+                            mimeType = "application/pdf",
+                            inputBytes = totalIn,
+                            outputBytes = outFile.length(),
+                            note = "128-bit password protected",
+                        ),
+                    )
+                }
+
+                is PdfToolRequest.Unlock -> {
+                    val pwd = request.input.pdfPassword ?: error("Enter the PDF password first")
+                    val stem = safeStemFromName(request.input.name, "document")
+                    val outFile = uniqueFile(outDir, "${stem}_unlocked.pdf")
+                    PdfBoxOptimizer.unlockPdf(
+                        context = context,
+                        srcFile = request.input.stagedFile,
+                        password = pwd,
+                        outFile = outFile,
+                    )
+                    results.add(
+                        SqueezeResultItem(
+                            outputFile = outFile,
+                            displayName = outFile.name,
+                            mimeType = "application/pdf",
+                            inputBytes = totalIn,
+                            outputBytes = outFile.length(),
+                            note = "password removed",
+                        ),
+                    )
+                }
+
+                is PdfToolRequest.PdfToImages -> {
+                    val cfg = SqueezeConfig(
+                        target = request.target,
+                        quality = request.quality,
+                        maxDim = request.maxDim,
+                        pageRangeSpec = request.pageRangeSpec,
+                        appendMinSuffix = false,
+                    )
+                    results.addAll(
+                        processPdfItem(
+                            context = context,
+                            item = request.input,
+                            outDir = outDir,
+                            config = cfg,
+                            isCancelled = isCancelled,
+                        ),
+                    )
+                }
+            }
+        } catch (ce: CancellationException) {
+            runCatching { outDir.deleteRecursively() }
+            throw ce
+        } catch (err: Error) {
+            throw err
+        } catch (ex: Exception) {
+            errors.add("${toolKind.title}: ${ex.message ?: ex.javaClass.simpleName}")
+        }
+
+        val origin = InputOriginResolver.resolveOrigin(toolInputs)
+        val sourceNames = toolInputs.map { it.name }
+        for (i in results.indices) {
+            results[i] = results[i].copy(
+                origin = origin,
+                originDetail = toolKind.badge,
+                sourceNames = sourceNames,
+            )
+        }
+        onProgress(toolInputs.size.coerceAtLeast(1), toolInputs.size.coerceAtLeast(1), "Done")
+
+        val effIn = if (results.isEmpty()) totalIn else results.sumOf { it.inputBytes }
+        return BatchSummary(
+            items = results,
+            errors = errors,
+            totalInputBytes = effIn,
+            totalOutputBytes = results.sumOf { it.outputBytes },
+        )
     }
 }

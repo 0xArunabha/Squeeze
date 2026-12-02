@@ -14,9 +14,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
@@ -110,8 +108,8 @@ fun MediaThumbnail(
         Icon(
             imageVector = when {
                 isLocked -> Icons.Rounded.Lock
-                isPdf -> Icons.Rounded.PictureAsPdf
-                else -> Icons.Rounded.Image
+                isPdf -> AppIcons.Rounded.PictureAsPdf
+                else -> AppIcons.Rounded.Image
             },
             contentDescription = null,
             tint = MaterialTheme.colorScheme.primary.copy(alpha = 1f - imgAlpha),

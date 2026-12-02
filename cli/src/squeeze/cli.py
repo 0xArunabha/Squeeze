@@ -304,8 +304,18 @@ def _print_results(results: list[FileResult], quiet: bool, dry_run: bool) -> int
 
 
 def run_cli(argv: list[str] | None = None) -> int:
+    actual_argv = list(sys.argv[1:] if argv is None else argv)
+    if actual_argv[:1] == ["send"]:
+        from .transfer import run_send_cli
+
+        return run_send_cli(actual_argv[1:])
+    if actual_argv[:1] == ["pull"]:
+        from .transfer import run_pull_cli
+
+        return run_pull_cli(actual_argv[1:])
+
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(actual_argv)
 
     try:
         sources, root_map = discover_inputs(args.inputs, recursive=args.recursive)

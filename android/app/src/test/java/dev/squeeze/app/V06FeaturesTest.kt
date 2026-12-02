@@ -3,6 +3,8 @@ package dev.squeeze.app
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.nio.file.Files
 
 class V06FeaturesTest {
     @Test
@@ -165,14 +167,244 @@ class V06FeaturesTest {
     @Test
     fun lanServerSanitizesUploadNamesAndEnforcesPinAuth() {
         assertEquals("invoice_2026.pdf", LanDropServer.sanitizeUploadName("../../dir/invoice?2026.pdf"))
+        assertEquals("report_2026.pdf", LanDropServer.sanitizeUploadName("..\\dir\\report\t2026.pdf"))
         assertTrue(LanDropServer.sanitizeUploadName("...").startsWith("file_"))
 
-        val pin = "4829"
+        val generatedPin = LanDropServer.generateSessionPin()
+        assertEquals(8, generatedPin.length)
+        assertTrue(generatedPin.all { it.isDigit() })
+
+        val cookieHeader = LanDropServer.buildSessionCookieHeader(generatedPin)
+        assertTrue(cookieHeader.contains("squeeze_pin=$generatedPin"))
+        assertTrue(cookieHeader.contains("HttpOnly"))
+        assertTrue(cookieHeader.contains("SameSite=Strict"))
+
+        val pin = "48291034"
         assertTrue(!LanDropServer.isAuthorizedRequest(true, pin, null, null, null))
-        assertTrue(!LanDropServer.isAuthorizedRequest(true, pin, "pin=0000", null, null))
-        assertTrue(LanDropServer.isAuthorizedRequest(true, pin, "pin=4829", null, null))
-        assertTrue(LanDropServer.isAuthorizedRequest(true, pin, null, "4829", null))
-        assertTrue(LanDropServer.isAuthorizedRequest(true, pin, null, null, "other=1; squeeze_pin=4829"))
+        assertTrue(!LanDropServer.isAuthorizedRequest(true, pin, "pin=00000000", null, null))
+        assertTrue(LanDropServer.isAuthorizedRequest(true, pin, "pin=48291034", null, null))
+        assertTrue(LanDropServer.isAuthorizedRequest(true, pin, null, "48291034", null))
+        assertTrue(LanDropServer.isAuthorizedRequest(true, pin, null, null, "other=1; squeeze_pin=48291034"))
         assertTrue(LanDropServer.isAuthorizedRequest(false, pin, null, null, null))
+
+        val limiter = PinRateLimiter(maxFailures = 5, lockoutDurationMs = 60_000L)
+        repeat(4) {
+            assertEquals(0L, limiter.recordFailure("192.168.1.50", nowMs = 1_000L + it))
+            assertEquals(0L, limiter.remainingLockoutMs("192.168.1.50", nowMs = 1_000L + it))
+        }
+        val lockedMs = limiter.recordFailure("192.168.1.50", nowMs = 2_000L)
+        assertTrue(lockedMs >= 60_000L)
+        assertTrue(limiter.remainingLockoutMs("192.168.1.50", nowMs = 30_000L) > 0L)
+        assertEquals(0L, limiter.remainingLockoutMs("192.168.1.50", nowMs = 63_000L))
+        limiter.recordSuccess("192.168.1.50")
+    }
+
+    @Test
+    fun stagingSanitizesTraversalPathsAndSummaryCarriesWarnings() {
+        assertEquals("x.jpg", InputStaging.sanitizeFileName("../../files/x.jpg"))
+        val cleaned = InputStaging.sanitizeFileName("a/b\\c\n\t.pdf")
+        assertTrue(!cleaned.contains('/'))
+        assertTrue(!cleaned.contains('\\'))
+        assertTrue(!cleaned.contains('\n'))
+
+        val dir = Files.createTempDirectory("squeeze_path_test").toFile()
+        try {
+            val out = SqueezeEngine.uniqueFile(dir, "../../files/x.jpg")
+            assertEquals(dir.canonicalFile, out.parentFile?.canonicalFile)
+            assertEquals("x.jpg", out.name)
+            assertTrue(out.canonicalPath.startsWith(dir.canonicalPath + File.separator))
+        } finally {
+            dir.deleteRecursively()
+        }
+
+        val summary = BatchSummary(
+            items = emptyList(),
+            errors = emptyList(),
+            totalInputBytes = 100L,
+            totalOutputBytes = 100L,
+            warnings = listOf("OCR skipped on page 2"),
+        )
+        assertEquals(listOf("OCR skipped on page 2"), summary.warnings)
+    }
+
+    @Test
+    fun pdfGeometryHelperComputesRotatedCoordinatesAndFormatting() {
+        assertEquals(0, PdfGeometryHelper.normalizeRotation(360))
+        assertEquals(270, PdfGeometryHelper.normalizeRotation(-90))
+        assertEquals(595f to 842f, PdfGeometryHelper.visualDimensions(595f, 842f, 0))
+        assertEquals(842f to 595f, PdfGeometryHelper.visualDimensions(595f, 842f, 90))
+        assertEquals(842f to 595f, PdfGeometryHelper.visualDimensions(595f, 842f, 270))
+
+        val numCfg = PageNumberConfig(
+            position = PageNumberPosition.TOP_RIGHT,
+            format = PageNumberFormat.PAGE_OF_TOTAL,
+            startNumber = 5,
+            fontSizePt = 12f,
+            marginPt = 20f,
+        )
+        assertEquals("Page 5 of 9", PdfGeometryHelper.formatPageNumber(0, 5, numCfg))
+        assertEquals("Page 9 of 9", PdfGeometryHelper.formatPageNumber(4, 5, numCfg))
+        val (nx, ny) = PdfGeometryHelper.computePageNumberVisualPosition(600f, 800f, 80f, numCfg)
+        assertEquals(500f, nx, 0.01f)
+        assertTrue(ny > 760f)
+
+        val sigBox = PdfGeometryHelper.computeSignatureVisualRect(
+            visW = 600f,
+            visH = 800f,
+            imgWidthPx = 400,
+            imgHeightPx = 100,
+            normCenterX = 0.5f,
+            normCenterYFromTop = 0.8f,
+            normWidth = 0.5f,
+        )
+        assertEquals(300f, sigBox.widthPt, 0.01f)
+        assertEquals(75f, sigBox.heightPt, 0.01f)
+        assertEquals(150f, sigBox.vx, 0.01f)
+        assertEquals(122.5f, sigBox.vy, 0.01f)
+
+        // Tall signature clamps height <= 65% of visual page height and scales width proportionally
+        val tallBox = PdfGeometryHelper.computeSignatureVisualRect(
+            visW = 600f,
+            visH = 200f,
+            imgWidthPx = 100,
+            imgHeightPx = 400,
+            normCenterX = 0.5f,
+            normCenterYFromTop = 0.5f,
+            normWidth = 0.5f,
+        )
+        assertEquals(130f, tallBox.heightPt, 0.01f)
+        assertEquals(32.5f, tallBox.widthPt, 0.01f)
+
+        // 90 deg CW: visual BL (0,0) -> raw BR (boxMaxX, boxMinY); +vx -> +rawY; +vy -> -rawX
+        val m90 = PdfGeometryHelper.buildVisualImageTransformParams(
+            boxMinX = 0f,
+            boxMinY = 0f,
+            boxMaxX = 595f,
+            boxMaxY = 842f,
+            rotationDeg = 90,
+            vx = 40f,
+            vy = 30f,
+            wPt = 120f,
+            hPt = 50f,
+        )
+        assertEquals(0f, m90[0], 0.01f)
+        assertEquals(120f, m90[1], 0.01f)
+        assertEquals(-50f, m90[2], 0.01f)
+        assertEquals(0f, m90[3], 0.01f)
+        assertEquals(565f, m90[4], 0.01f)
+        assertEquals(40f, m90[5], 0.01f)
+
+        val (tx270, ty270, rad270) = PdfGeometryHelper.buildVisualTextOriginAndAngle(
+            boxMinX = 0f,
+            boxMinY = 0f,
+            boxMaxX = 595f,
+            boxMaxY = 842f,
+            rotationDeg = 270,
+            vx = 25f,
+            vy = 40f,
+        )
+        assertEquals(40f, tx270, 0.01f)
+        assertEquals(817f, ty270, 0.01f)
+        assertEquals(Math.toRadians(270.0), rad270, 0.0001)
+    }
+
+    @Test
+    fun tlsCertManagerAndTransferStorageHelpersWorkCleanly() {
+        val mat = LanTlsCertManager.createSelfSignedMaterial(
+            sanIpAddresses = listOf("192.168.43.1", "127.0.0.1"),
+            sanDnsNames = listOf("squeeze.local"),
+        )
+        assertEquals(64, mat.fingerprintSha256Hex.length)
+        assertTrue(mat.fingerprintSha256Hex.matches(Regex("[0-9a-f]{64}")))
+        assertEquals("CN=Squeeze LAN Transfer", mat.certificate.subjectX500Principal.name)
+
+        val sanList = mat.certificate.subjectAlternativeNames?.map { it[1].toString() }.orEmpty()
+        assertTrue("Expected squeeze.local SAN in $sanList", "squeeze.local" in sanList)
+        assertTrue("Expected 192.168.43.1 SAN in $sanList", "192.168.43.1" in sanList)
+
+        val digestHex = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(mat.certificate.encoded)
+            .joinToString("") { "%02x".format(java.util.Locale.US, it) }
+        assertEquals(mat.fingerprintSha256Hex, digestHex)
+
+        // Verify KeyUsage bit 0 (digitalSignature) is actually set so BoringSSL/Conscrypt/JDK TLS accepts it
+        assertTrue("digitalSignature KeyUsage must be true", mat.certificate.keyUsage?.getOrNull(0) == true)
+
+        // Perform a genuine SSLServerSocket <-> SSLSocket handshake with the generated cert
+        val srvSock = mat.sslContext.serverSocketFactory.createServerSocket(
+            0,
+            4,
+            java.net.InetAddress.getByName("127.0.0.1"),
+        )
+        try {
+            val tm = object : javax.net.ssl.X509TrustManager {
+                override fun checkClientTrusted(c: Array<out java.security.cert.X509Certificate>?, a: String?) = Unit
+                override fun checkServerTrusted(c: Array<out java.security.cert.X509Certificate>?, a: String?) = Unit
+                override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = emptyArray()
+            }
+            val clientCtx = javax.net.ssl.SSLContext.getInstance("TLS").apply {
+                init(null, arrayOf<javax.net.ssl.TrustManager>(tm), java.security.SecureRandom())
+            }
+            val acceptThread = Thread {
+                srvSock.accept().use { s ->
+                    val ins = s.getInputStream()
+                    val b = ins.read()
+                    s.getOutputStream().write(if (b >= 0) b else 42)
+                    s.getOutputStream().flush()
+                }
+            }.apply { start() }
+
+            (clientCtx.socketFactory.createSocket("127.0.0.1", srvSock.localPort) as javax.net.ssl.SSLSocket).use { cli ->
+                cli.startHandshake()
+                val peerCert = cli.session.peerCertificates.first() as java.security.cert.X509Certificate
+                val peerFp = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(peerCert.encoded)
+                    .joinToString("") { "%02x".format(java.util.Locale.US, it) }
+                assertEquals(mat.fingerprintSha256Hex, peerFp)
+                cli.getOutputStream().write(77)
+                cli.getOutputStream().flush()
+                assertEquals(77, cli.getInputStream().read())
+            }
+            acceptThread.join(3000)
+        } finally {
+            srvSock.close()
+        }
+
+        // Check pairing key + key auth helper
+        val key = LanDropServer.generatePairingKey()
+        assertEquals(43, key.length)
+        assertTrue(
+            LanDropServer.isAuthorizedRequest(
+                pinEnabled = true,
+                expectedPin = "12345678",
+                queryString = "key=$key",
+                headerPin = null,
+                cookieHeader = null,
+                expectedKey = key,
+            ),
+        )
+        assertTrue(
+            !LanDropServer.isAuthorizedRequest(
+                pinEnabled = true,
+                expectedPin = "12345678",
+                queryString = "key=wrong_key",
+                headerPin = null,
+                cookieHeader = null,
+                expectedKey = key,
+            ),
+        )
+
+        // Relative path sanitization rejects traversal
+        assertEquals("", TransferStorage.sanitizeRelativePath("../../etc/passwd"))
+        assertEquals("Photos/Day1", TransferStorage.sanitizeRelativePath("Photos\\Day1/img.jpg"))
+        assertEquals("", TransferStorage.sanitizeRelativePath("C:/Users/secret.pdf"))
+
+        // Network interface classification & cellular exclusion
+        assertEquals(NetworkLinkKind.USB_TETHER, TransferStorage.classifyInterface("rndis0"))
+        assertEquals(NetworkLinkKind.HOTSPOT, TransferStorage.classifyInterface("swlan0"))
+        assertEquals(NetworkLinkKind.HOTSPOT, TransferStorage.classifyInterface("ap0"))
+        assertEquals(NetworkLinkKind.WIFI, TransferStorage.classifyInterface("wlan0"))
+        assertTrue(TransferStorage.isDisallowedInterface("rmnet_data0"))
+        assertTrue(TransferStorage.isDisallowedInterface("tun0"))
     }
 }

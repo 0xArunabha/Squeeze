@@ -1,0 +1,60 @@
+# Shared stdlib/test-runner/compose-test and app test-boundary symbols assumed present on
+# the app classpath by AndroidJUnitRunner and minifiedAndroidTest at runtime.
+# Applied ONLY to the `minified` testBuildType; `release` builds remain unaffected.
+-keep class androidx.tracing.** { *; }
+-keep class kotlin.** { *; }
+-keep class kotlinx.coroutines.** { *; }
+-keep class androidx.collection.** { *; }
+-keep class androidx.compose.foundation.** { *; }
+-keep class androidx.compose.ui.** { *; }
+-keep class androidx.compose.runtime.** { *; }
+-keep class androidx.lifecycle.** { *; }
+-keep class androidx.concurrent.futures.SuspendToFutureAdapter { *; }
+-keep class androidx.core.view.ViewGroupKt { *; }
+
+# Keep synthetic $default constructors/methods of app classes called directly by androidTest
+-keep class dev.squeeze.app.BatchSummary { *; }
+-keep class dev.squeeze.app.ChunkSessionInitResult { *; }
+-keep class dev.squeeze.app.ChunkWriteResult { *; }
+-keep class dev.squeeze.app.ChunkedTransferManager { *; }
+-keep class dev.squeeze.app.DirectHotspotController { *; }
+-keep class dev.squeeze.app.HistoryStore { *; }
+-keep class dev.squeeze.app.HotspotStatus { *; }
+-keep class dev.squeeze.app.InputItem { *; }
+-keep class dev.squeeze.app.InputKind { *; }
+-keep class dev.squeeze.app.InputOrigin { *; }
+-keep class dev.squeeze.app.InputStaging { *; }
+-keep class dev.squeeze.app.LanDropServer { *; }
+-keep class dev.squeeze.app.LanDropSnapshot { *; }
+-keep class dev.squeeze.app.LanMdnsAdvertiser { *; }
+-keep class dev.squeeze.app.LanQueueEntry { *; }
+-keep class dev.squeeze.app.LanTlsCertManager { *; }
+-keep class dev.squeeze.app.NetworkEndpointInfo { *; }
+-keep class dev.squeeze.app.NetworkLinkKind { *; }
+-keep class dev.squeeze.app.OutputTarget { *; }
+-keep class dev.squeeze.app.PageNumberConfig { *; }
+-keep class dev.squeeze.app.PageNumberFormat { *; }
+-keep class dev.squeeze.app.PageNumberPosition { *; }
+-keep class dev.squeeze.app.PdfBoxOptimizer { *; }
+-keep class dev.squeeze.app.PdfGeometryHelper { *; }
+-keep class dev.squeeze.app.PdfPageEdit { *; }
+-keep class dev.squeeze.app.PdfSignatureStamp { *; }
+-keep class dev.squeeze.app.PdfSplitMode { *; }
+-keep class dev.squeeze.app.PdfToolKind { *; }
+-keep class dev.squeeze.app.PdfToolRequest** { *; }
+-keep class dev.squeeze.app.ProcessedDocRecord { *; }
+-keep class dev.squeeze.app.PullableFileEntry { *; }
+-keep class dev.squeeze.app.ReceivedTransferEntry { *; }
+-keep class dev.squeeze.app.SavedPreferences { *; }
+-keep class dev.squeeze.app.ScanFilter { *; }
+-keep class dev.squeeze.app.SessionCommitResult { *; }
+-keep class dev.squeeze.app.SignatureStore { *; }
+-keep class dev.squeeze.app.SqueezeConfig { *; }
+-keep class dev.squeeze.app.SqueezeEngine { *; }
+-keep class dev.squeeze.app.SqueezeResultItem { *; }
+-keep class dev.squeeze.app.SqueezeViewModel { *; }
+-keep class dev.squeeze.app.StageResult** { *; }
+-keep class dev.squeeze.app.TlsServerMaterial { *; }
+-keep class dev.squeeze.app.TransferDestination { *; }
+-keep class dev.squeeze.app.TransferStorage { *; }
+-keep class dev.squeeze.app.VisualBoxSpec { *; }

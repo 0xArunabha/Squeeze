@@ -1,7 +1,9 @@
 package dev.squeeze.app
 
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.StatFs
 import android.provider.OpenableColumns
 import java.io.File
 import java.io.FileOutputStream
@@ -11,15 +13,45 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 
+sealed class StageResult {
+    data class Accepted(val item: InputItem) : StageResult()
+    data class Rejected(val fileName: String, val reason: String) : StageResult()
+}
+
 object InputStaging {
     private const val INPUTS_DIR = "inputs"
+    private const val MIN_FREE_SPACE_BYTES = 16L * 1024L * 1024L
     private val captureSeq = AtomicInteger(0)
+
+    private val SUPPORTED_IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "heic", "heif", "bmp")
 
     fun createCameraCaptureFile(context: Context): File {
         val dir = File(context.cacheDir, "camera").apply { mkdirs() }
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
         val seq = captureSeq.incrementAndGet()
         return File(dir, "scan_${stamp}_$seq.jpg")
+    }
+
+    fun sanitizeFileName(rawName: String, fallbackPrefix: String = "file"): String {
+        val base = rawName.substringAfterLast('/')
+            .substringAfterLast('\\')
+            .trim()
+            .trimStart('.')
+        val cleaned = base.replace(Regex("[^A-Za-z0-9._ -]"), "_")
+            .replace(Regex("_{2,}"), "_")
+            .trim(' ', '.')
+            .take(120)
+            .trim(' ', '.')
+        return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") {
+            "${fallbackPrefix}_${System.currentTimeMillis()}"
+        } else {
+            cleaned
+        }
+    }
+
+    fun sanitizeDisplayName(rawName: String, isPdf: Boolean, mime: String): String {
+        val safe = sanitizeFileName(rawName)
+        return ensureExtension(safe, isPdf, mime)
     }
 
     fun stageCapturedImage(
@@ -31,9 +63,12 @@ object InputStaging {
     ): InputItem? {
         if (!capturedFile.exists() || capturedFile.length() == 0L) return null
         val dir = File(context.cacheDir, INPUTS_DIR).apply { mkdirs() }
-        val stagedFile = File(dir, "${UUID.randomUUID()}_${capturedFile.name}")
-        capturedFile.copyTo(stagedFile, overwrite = true)
-        runCatching { capturedFile.delete() }
+        val safeName = sanitizeFileName(capturedFile.name, "scan")
+        val stagedFile = File(dir, "${UUID.randomUUID()}_$safeName")
+        if (!capturedFile.renameTo(stagedFile)) {
+            capturedFile.copyTo(stagedFile, overwrite = true)
+            runCatching { capturedFile.delete() }
+        }
 
         val detectedQuad = presetQuad ?: if (autoDetectQuad) {
             runCatching {
@@ -54,7 +89,7 @@ object InputStaging {
             id = stagedFile.name,
             sourceUri = Uri.fromFile(stagedFile),
             stagedFile = stagedFile,
-            name = capturedFile.name,
+            name = safeName,
             sizeBytes = stagedFile.length(),
             mimeType = "image/jpeg",
             kind = InputKind.IMAGE,
@@ -72,40 +107,74 @@ object InputStaging {
         mimeTypeHint: String = "",
         origin: InputOrigin = InputOrigin.LAN_DROP,
         originDetail: String = origin.emptyBadge,
-    ): InputItem? {
-        if (!sourceFile.exists() || sourceFile.length() == 0L) return null
-        val lowerName = displayName.lowercase()
-        val rawMime = mimeTypeHint.lowercase()
-        val isPdf = rawMime == "application/pdf" || lowerName.endsWith(".pdf")
-        val isImg = rawMime.startsWith("image/") || lowerName.endsWith(".jpg") ||
-            lowerName.endsWith(".jpeg") || lowerName.endsWith(".png") ||
-            lowerName.endsWith(".webp") || lowerName.endsWith(".heic") ||
-            lowerName.endsWith(".heif") || lowerName.endsWith(".bmp")
-        if (!isPdf && !isImg) return null
+        moveSource: Boolean = false,
+    ): InputItem? = (stageLocalFileDetailed(
+        context = context,
+        sourceFile = sourceFile,
+        displayName = displayName,
+        mimeTypeHint = mimeTypeHint,
+        origin = origin,
+        originDetail = originDetail,
+        moveSource = moveSource,
+    ) as? StageResult.Accepted)?.item
 
-        val effectiveMime = when {
-            rawMime.isNotBlank() -> rawMime
-            isPdf -> "application/pdf"
-            else -> "image/*"
+    fun stageLocalFileDetailed(
+        context: Context,
+        sourceFile: File,
+        displayName: String,
+        mimeTypeHint: String = "",
+        origin: InputOrigin = InputOrigin.LAN_DROP,
+        originDetail: String = origin.emptyBadge,
+        moveSource: Boolean = true,
+    ): StageResult {
+        if (!sourceFile.exists() || sourceFile.length() == 0L) {
+            return StageResult.Rejected(displayName, "Empty or missing file")
         }
-        val ensuredName = ensureExtension(displayName, isPdf, effectiveMime)
-        val safeFileName = ensuredName.replace(Regex("[^A-Za-z0-9._-]"), "_")
-        val dir = File(context.cacheDir, INPUTS_DIR).apply { mkdirs() }
-        val stagedFile = File(dir, "${UUID.randomUUID()}_$safeFileName")
-        sourceFile.copyTo(stagedFile, overwrite = true)
-        val needsPassword = if (isPdf) PdfBoxOptimizer.needsPassword(context, stagedFile) else false
+        val classification = classifyType(displayName, mimeTypeHint)
+        if (classification.rejectionReason != null) {
+            return StageResult.Rejected(sanitizeFileName(displayName), classification.rejectionReason)
+        }
 
-        return InputItem(
-            id = stagedFile.name,
-            sourceUri = Uri.fromFile(stagedFile),
-            stagedFile = stagedFile,
-            name = ensuredName,
-            sizeBytes = stagedFile.length(),
-            mimeType = effectiveMime,
-            kind = if (isPdf) InputKind.PDF else InputKind.IMAGE,
-            isPasswordLocked = needsPassword,
-            origin = origin,
-            originDetail = originDetail,
+        val ensuredName = sanitizeDisplayName(displayName, classification.isPdf, classification.effectiveMime)
+        val dir = File(context.cacheDir, INPUTS_DIR).apply { mkdirs() }
+        val stagedFile = File(dir, "${UUID.randomUUID()}_$ensuredName")
+
+        if (moveSource) {
+            if (!sourceFile.renameTo(stagedFile)) {
+                val freeBytes = availableCacheBytes(context)
+                if (sourceFile.length() > freeBytes - MIN_FREE_SPACE_BYTES) {
+                    return StageResult.Rejected(ensuredName, "Not enough free storage space")
+                }
+                sourceFile.copyTo(stagedFile, overwrite = true)
+                runCatching { sourceFile.delete() }
+            }
+        } else {
+            val freeBytes = availableCacheBytes(context)
+            if (sourceFile.length() > freeBytes - MIN_FREE_SPACE_BYTES) {
+                return StageResult.Rejected(ensuredName, "Not enough free storage space")
+            }
+            sourceFile.copyTo(stagedFile, overwrite = true)
+        }
+
+        val validation = validateStagedContent(context, stagedFile, classification.isPdf, classification.effectiveMime)
+        if (validation.rejectionReason != null) {
+            runCatching { stagedFile.delete() }
+            return StageResult.Rejected(ensuredName, validation.rejectionReason)
+        }
+
+        return StageResult.Accepted(
+            InputItem(
+                id = stagedFile.name,
+                sourceUri = Uri.fromFile(stagedFile),
+                stagedFile = stagedFile,
+                name = ensureExtension(sanitizeFileName(displayName), classification.isPdf, validation.verifiedMime),
+                sizeBytes = stagedFile.length(),
+                mimeType = validation.verifiedMime,
+                kind = if (classification.isPdf) InputKind.PDF else InputKind.IMAGE,
+                isPasswordLocked = validation.needsPassword,
+                origin = origin,
+                originDetail = originDetail,
+            ),
         )
     }
 
@@ -113,79 +182,188 @@ object InputStaging {
         context: Context,
         uri: Uri,
         origin: InputOrigin? = null,
-    ): InputItem? {
-        val resolver = context.contentResolver
-        val rawMime = resolver.getType(uri).orEmpty().lowercase()
-        var displayName = uri.lastPathSegment?.substringAfterLast('/') ?: "file"
+    ): InputItem? = (stageUriDetailed(context, uri, origin) as? StageResult.Accepted)?.item
 
-        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
-                    displayName = cursor.getString(nameIdx)
+    fun stageUriDetailed(
+        context: Context,
+        uri: Uri,
+        origin: InputOrigin? = null,
+    ): StageResult {
+        val resolver = context.contentResolver
+        val rawMime = resolver.getType(uri).orEmpty().lowercase(Locale.US)
+        var displayName = uri.lastPathSegment?.substringAfterLast('/') ?: "file"
+        var declaredSize = -1L
+
+        runCatching {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                        displayName = cursor.getString(nameIdx)
+                    }
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                        declaredSize = cursor.getLong(sizeIdx)
+                    }
                 }
             }
         }
 
-        val lowerName = displayName.lowercase()
-        val isPdf = rawMime == "application/pdf" || lowerName.endsWith(".pdf")
-        val isImg = rawMime.startsWith("image/") || lowerName.endsWith(".jpg") ||
-            lowerName.endsWith(".jpeg") || lowerName.endsWith(".png") ||
-            lowerName.endsWith(".webp") || lowerName.endsWith(".heic") ||
-            lowerName.endsWith(".heif") || lowerName.endsWith(".bmp")
-
-        if (!isPdf && !isImg) return null
-
-        val kind = if (isPdf) InputKind.PDF else InputKind.IMAGE
-        val effectiveMime = when {
-            rawMime.isNotBlank() -> rawMime
-            isPdf -> "application/pdf"
-            else -> "image/*"
+        val classification = classifyType(displayName, rawMime)
+        if (classification.rejectionReason != null) {
+            return StageResult.Rejected(sanitizeFileName(displayName), classification.rejectionReason)
         }
 
-        val ensuredName = ensureExtension(displayName, isPdf, effectiveMime)
-        val safeFileName = ensuredName.replace(Regex("[^A-Za-z0-9._-]"), "_")
-        val dir = File(context.cacheDir, INPUTS_DIR).apply { mkdirs() }
-        val stagedFile = File(dir, "${UUID.randomUUID()}_$safeFileName")
+        val ensuredName = sanitizeDisplayName(displayName, classification.isPdf, classification.effectiveMime)
+        val availBytes = availableCacheBytes(context)
+        if (availBytes <= MIN_FREE_SPACE_BYTES ||
+            (declaredSize > 0L && declaredSize > availBytes - MIN_FREE_SPACE_BYTES)
+        ) {
+            return StageResult.Rejected(ensuredName, "Not enough free storage space")
+        }
 
+        val dir = File(context.cacheDir, INPUTS_DIR).apply { mkdirs() }
+        val stagedFile = File(dir, "${UUID.randomUUID()}_$ensuredName")
+
+        var diskFull = false
         val copied = runCatching {
             resolver.openInputStream(uri)?.use { input ->
+                val maxCopyBytes = (availBytes - MIN_FREE_SPACE_BYTES).coerceAtLeast(0L)
+                var copiedBytes = 0L
+                val buf = ByteArray(16_384)
                 FileOutputStream(stagedFile).use { output ->
-                    input.copyTo(output)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        copiedBytes += n
+                        if (copiedBytes > maxCopyBytes) {
+                            diskFull = true
+                            return@use false
+                        }
+                        output.write(buf, 0, n)
+                    }
                 }
-                true
+                !diskFull
             } ?: false
         }.getOrDefault(false)
 
         if (!copied || !stagedFile.exists() || stagedFile.length() == 0L) {
-            stagedFile.delete()
-            return null
+            runCatching { stagedFile.delete() }
+            val reason = if (diskFull) "Not enough free storage space" else "Could not read file"
+            return StageResult.Rejected(ensuredName, reason)
         }
 
-        val needsPassword = if (isPdf) PdfBoxOptimizer.needsPassword(context, stagedFile) else false
-        val resolvedOrigin = origin ?: if (isPdf) InputOrigin.PDF_FILES else InputOrigin.GALLERY
+        val validation = validateStagedContent(context, stagedFile, classification.isPdf, classification.effectiveMime)
+        if (validation.rejectionReason != null) {
+            runCatching { stagedFile.delete() }
+            return StageResult.Rejected(ensuredName, validation.rejectionReason)
+        }
+
+        val resolvedOrigin = origin ?: if (classification.isPdf) InputOrigin.PDF_FILES else InputOrigin.GALLERY
         val detail = if (resolvedOrigin == InputOrigin.SHARED_APP) {
             inferSharedOriginDetail(uri)
         } else {
             resolvedOrigin.emptyBadge
         }
 
-        return InputItem(
-            id = stagedFile.name,
-            sourceUri = uri,
-            stagedFile = stagedFile,
-            name = ensuredName,
-            sizeBytes = stagedFile.length(),
-            mimeType = effectiveMime,
-            kind = kind,
-            isPasswordLocked = needsPassword,
-            origin = resolvedOrigin,
-            originDetail = detail,
+        val finalName = ensureExtension(sanitizeFileName(displayName), classification.isPdf, validation.verifiedMime)
+        return StageResult.Accepted(
+            InputItem(
+                id = stagedFile.name,
+                sourceUri = uri,
+                stagedFile = stagedFile,
+                name = finalName,
+                sizeBytes = stagedFile.length(),
+                mimeType = validation.verifiedMime,
+                kind = if (classification.isPdf) InputKind.PDF else InputKind.IMAGE,
+                isPasswordLocked = validation.needsPassword,
+                origin = resolvedOrigin,
+                originDetail = detail,
+            ),
         )
     }
 
+    private data class TypeClassification(
+        val isPdf: Boolean,
+        val effectiveMime: String,
+        val rejectionReason: String? = null,
+    )
+
+    private fun classifyType(displayName: String, rawMimeHint: String): TypeClassification {
+        val lowerName = displayName.lowercase(Locale.US)
+        val rawMime = rawMimeHint.lowercase(Locale.US).substringBefore(';').trim()
+        val ext = lowerName.substringAfterLast('.', "")
+
+        if (rawMime == "image/gif" || ext == "gif") {
+            return TypeClassification(false, rawMime, "Animated GIFs are not supported")
+        }
+        if (rawMime == "image/svg+xml" || ext == "svg") {
+            return TypeClassification(false, rawMime, "SVG vector images are not supported")
+        }
+
+        val isPdf = rawMime == "application/pdf" || ext == "pdf"
+        if (isPdf) {
+            return TypeClassification(isPdf = true, effectiveMime = "application/pdf")
+        }
+
+        val isSupportedImgMime = rawMime.startsWith("image/") &&
+            rawMime != "image/gif" && rawMime != "image/svg+xml"
+        val isSupportedImgExt = ext in SUPPORTED_IMAGE_EXTENSIONS
+        if (isSupportedImgMime || isSupportedImgExt) {
+            val mime = if (rawMime.isNotBlank()) rawMime else mimeForExtension(ext)
+            return TypeClassification(isPdf = false, effectiveMime = mime)
+        }
+
+        return TypeClassification(false, rawMime, "Unsupported file format")
+    }
+
+    private data class ContentValidation(
+        val verifiedMime: String,
+        val needsPassword: Boolean = false,
+        val rejectionReason: String? = null,
+    )
+
+    private fun validateStagedContent(
+        context: Context,
+        stagedFile: File,
+        isPdf: Boolean,
+        hintMime: String,
+    ): ContentValidation {
+        if (isPdf) {
+            val hasPdfHeader = runCatching {
+                stagedFile.inputStream().use { ins ->
+                    val buf = ByteArray(1024)
+                    val len = ins.read(buf)
+                    if (len <= 0) return@use false
+                    String(buf, 0, len, Charsets.US_ASCII).contains("%PDF-")
+                }
+            }.getOrDefault(false)
+            if (!hasPdfHeader) {
+                return ContentValidation(hintMime, rejectionReason = "Not a valid PDF file")
+            }
+            val needsPwd = PdfBoxOptimizer.needsPassword(context, stagedFile)
+            return ContentValidation("application/pdf", needsPassword = needsPwd)
+        }
+
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(stagedFile.absolutePath, opts)
+        val decodedMime = opts.outMimeType?.lowercase(Locale.US)
+        if (decodedMime == "image/gif") {
+            return ContentValidation(decodedMime, rejectionReason = "Animated GIFs are not supported")
+        }
+        if (opts.outWidth <= 0 || opts.outHeight <= 0) {
+            return ContentValidation(hintMime, rejectionReason = "Image format cannot be decoded")
+        }
+        return ContentValidation(verifiedMime = decodedMime ?: hintMime)
+    }
+
+    private fun availableCacheBytes(context: Context): Long = runCatching {
+        val stats = StatFs(context.cacheDir.absolutePath)
+        stats.availableBytes
+    }.getOrDefault(Long.MAX_VALUE)
+
     fun inferSharedOriginDetail(uri: Uri): String {
-        val auth = uri.authority.orEmpty().lowercase()
+        val auth = uri.authority.orEmpty().lowercase(Locale.US)
         return when {
             "whatsapp" in auth -> "WhatsApp"
             "telegram" in auth -> "Telegram"
@@ -218,17 +396,38 @@ object InputStaging {
         return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
     }
 
-    fun pruneOldStagedFiles(context: Context, maxAgeMs: Long = 2 * 60 * 60 * 1000L) {
+    fun pruneOldStagedFiles(
+        context: Context,
+        maxAgeMs: Long = 2 * 60 * 60 * 1000L,
+        protectedPaths: Set<String> = emptySet(),
+    ) {
+        val cutoff = System.currentTimeMillis() - maxAgeMs
         for (sub in listOf(INPUTS_DIR, "tmp", "camera")) {
             val dir = File(context.cacheDir, sub)
             if (!dir.exists()) continue
-            val cutoff = System.currentTimeMillis() - maxAgeMs
             dir.listFiles()?.forEach { file ->
-                if (file.lastModified() < cutoff) {
+                if (file.lastModified() < cutoff && file.absolutePath !in protectedPaths) {
                     runCatching { file.delete() }
                 }
             }
         }
+        val outputsDir = File(context.cacheDir, "outputs")
+        if (outputsDir.exists()) {
+            outputsDir.listFiles()?.forEach { entry ->
+                val isProtected = entry.walkTopDown().any { it.absolutePath in protectedPaths }
+                if (!isProtected && entry.lastModified() < cutoff) {
+                    runCatching { entry.deleteRecursively() }
+                }
+            }
+        }
+    }
+
+    private fun mimeForExtension(ext: String): String = when (ext) {
+        "png" -> "image/png"
+        "webp" -> "image/webp"
+        "heic", "heif" -> "image/heic"
+        "bmp" -> "image/bmp"
+        else -> "image/jpeg"
     }
 
     private fun ensureExtension(name: String, isPdf: Boolean, mime: String): String {
@@ -237,6 +436,9 @@ object InputStaging {
             isPdf -> "pdf"
             mime.contains("png") -> "png"
             mime.contains("webp") -> "webp"
+            mime.contains("heic") -> "heic"
+            mime.contains("heif") -> "heif"
+            mime.contains("bmp") -> "bmp"
             else -> "jpg"
         }
         return "$name.$ext"

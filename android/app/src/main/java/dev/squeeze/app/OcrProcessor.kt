@@ -9,6 +9,9 @@ import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.util.Locale
+import java.util.concurrent.CancellationException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -23,32 +26,51 @@ data class OcrWordBox(
 data class OcrPageResult(
     val fullText: String,
     val words: List<OcrWordBox>,
+    val failed: Boolean = false,
+    val errorMessage: String? = null,
 )
 
-object OcrProcessor {
-    suspend fun recognizeBitmap(bitmap: Bitmap): OcrPageResult {
-        var recognizer: TextRecognizer? = null
-        return try {
-            val client = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-            recognizer = client
-            val image = InputImage.fromBitmap(bitmap, 0)
-            val visionText = client.process(image).awaitResult()
-            extractPageResult(visionText, bitmap.width, bitmap.height)
-        } finally {
-            runCatching { recognizer?.close() }
+class OcrSession : AutoCloseable {
+    @Volatile
+    private var client: TextRecognizer? = null
+    private var initError: Throwable? = null
+
+    private fun getOrInitClient(): TextRecognizer? {
+        if (initError != null) return null
+        client?.let { return it }
+        return synchronized(this) {
+            client?.let { return it }
+            try {
+                TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS).also { client = it }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Error) {
+                throw err
+            } catch (ex: Exception) {
+                initError = ex
+                null
+            }
         }
     }
 
-    fun recognizeBitmapBlocking(bitmap: Bitmap): OcrPageResult {
-        var recognizer: TextRecognizer? = null
+    fun recognizeBlocking(
+        bitmap: Bitmap,
+        isCancelled: () -> Boolean = { false },
+    ): OcrPageResult {
+        if (isCancelled()) throw CancellationException("Cancelled by user")
+        val activeClient = getOrInitClient()
+            ?: return OcrPageResult(
+                fullText = "",
+                words = emptyList(),
+                failed = true,
+                errorMessage = initError?.message ?: "OCR initialization failed",
+            )
         return try {
-            val client = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-            recognizer = client
             val image = InputImage.fromBitmap(bitmap, 0)
-            val latch = java.util.concurrent.CountDownLatch(1)
+            val latch = CountDownLatch(1)
             var result: Text? = null
             var error: Throwable? = null
-            client.process(image)
+            activeClient.process(image)
                 .addOnSuccessListener { txt ->
                     result = txt
                     latch.countDown()
@@ -60,18 +82,96 @@ object OcrProcessor {
                 .addOnCanceledListener {
                     latch.countDown()
                 }
-            latch.await(15, java.util.concurrent.TimeUnit.SECONDS)
-            if (error != null) throw error!!
-            val txt = result ?: return OcrPageResult("", emptyList())
-            extractPageResult(txt, bitmap.width, bitmap.height)
-        } catch (_: Throwable) {
-            OcrPageResult("", emptyList())
+
+            val deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(15)
+            while (true) {
+                if (isCancelled()) throw CancellationException("Cancelled by user")
+                val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())
+                if (remainingMs <= 0L) {
+                    return OcrPageResult(
+                        fullText = "",
+                        words = emptyList(),
+                        failed = true,
+                        errorMessage = "OCR timed out",
+                    )
+                }
+                if (latch.await(minOf(200L, remainingMs), TimeUnit.MILLISECONDS)) break
+            }
+
+            error?.let { err ->
+                if (err is CancellationException) throw err
+                if (err is Error) throw err
+                return OcrPageResult(
+                    fullText = "",
+                    words = emptyList(),
+                    failed = true,
+                    errorMessage = err.message ?: err.javaClass.simpleName,
+                )
+            }
+            val txt = result ?: return OcrPageResult(
+                fullText = "",
+                words = emptyList(),
+                failed = true,
+                errorMessage = "OCR cancelled or empty",
+            )
+            OcrProcessor.extractPageResult(txt, bitmap.width, bitmap.height)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Error) {
+            throw err
+        } catch (ex: Exception) {
+            OcrPageResult(
+                fullText = "",
+                words = emptyList(),
+                failed = true,
+                errorMessage = ex.message ?: ex.javaClass.simpleName,
+            )
+        }
+    }
+
+    override fun close() {
+        val active = client
+        client = null
+        if (active != null) {
+            runCatching { active.close() }
+        }
+    }
+}
+
+object OcrProcessor {
+    fun openSession(): OcrSession = OcrSession()
+
+    suspend fun recognizeBitmap(bitmap: Bitmap): OcrPageResult {
+        var recognizer: TextRecognizer? = null
+        return try {
+            val client = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+            recognizer = client
+            val image = InputImage.fromBitmap(bitmap, 0)
+            val visionText = client.process(image).awaitResult()
+            extractPageResult(visionText, bitmap.width, bitmap.height)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Error) {
+            throw err
         } finally {
             runCatching { recognizer?.close() }
         }
     }
 
-    private fun extractPageResult(visionText: Text, width: Int, height: Int): OcrPageResult {
+    fun recognizeBitmapBlocking(
+        bitmap: Bitmap,
+        session: OcrSession? = null,
+        isCancelled: () -> Boolean = { false },
+    ): OcrPageResult {
+        if (session != null) {
+            return session.recognizeBlocking(bitmap, isCancelled)
+        }
+        return openSession().use { temp ->
+            temp.recognizeBlocking(bitmap, isCancelled)
+        }
+    }
+
+    internal fun extractPageResult(visionText: Text, width: Int, height: Int): OcrPageResult {
         val safeW = width.coerceAtLeast(1).toFloat()
         val safeH = height.coerceAtLeast(1).toFloat()
         val words = mutableListOf<OcrWordBox>()

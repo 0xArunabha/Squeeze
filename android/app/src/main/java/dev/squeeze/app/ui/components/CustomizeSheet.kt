@@ -15,11 +15,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material.icons.rounded.Visibility
-import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -100,7 +95,7 @@ fun CustomizeSheet(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Icon(Icons.Rounded.Tune, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                    Icon(AppIcons.Rounded.Tune, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                     Text(
                         "Customize Output",
                         style = MaterialTheme.typography.titleLarge,
@@ -377,7 +372,7 @@ fun CustomizeSheet(
                                         if (isSuggestingName) {
                                             CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                                         } else {
-                                            Icon(Icons.Rounded.AutoAwesome, contentDescription = "Auto-name from OCR")
+                                            Icon(AppIcons.Rounded.AutoAwesome, contentDescription = "Auto-name from OCR")
                                         }
                                     }
                                 }
@@ -401,7 +396,7 @@ fun CustomizeSheet(
                         trailingIcon = {
                             IconButton(onClick = { showPassword = !showPassword }) {
                                 Icon(
-                                    if (showPassword) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                    if (showPassword) AppIcons.Rounded.VisibilityOff else AppIcons.Rounded.Visibility,
                                     contentDescription = "Toggle password",
                                 )
                             }

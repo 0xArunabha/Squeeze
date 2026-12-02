@@ -24,6 +24,10 @@ data class SavedPreferences(
     val keepExif: Boolean = false,
     val appendMinSuffix: Boolean = false,
     val autoSqueezeIncoming: Boolean = false,
+    val transferDestination: TransferDestination = TransferDestination.DOWNLOADS,
+    val customTransferTreeUri: String = "",
+    val customTransferFolderLabel: String = "",
+    val lanUseTls: Boolean = true,
 ) {
     val splitPdfPages: Boolean get() = pdfSplitMode == PdfSplitMode.PER_PAGE
 }
@@ -111,6 +115,10 @@ object SettingsStore {
     private const val KEY_MIN_SUFFIX = "append_min_suffix"
     private const val KEY_AUTO_INCOMING = "auto_squeeze_incoming"
     private const val KEY_CUSTOM_PROFILES = "custom_workflow_profiles"
+    private const val KEY_TRANSFER_DEST = "transfer_destination"
+    private const val KEY_TRANSFER_TREE_URI = "transfer_tree_uri"
+    private const val KEY_TRANSFER_TREE_LABEL = "transfer_tree_label"
+    private const val KEY_LAN_USE_TLS = "lan_use_tls"
 
     val BUILT_IN_PROFILES: List<WorkflowProfile> = listOf(
         WorkflowProfile(
@@ -200,6 +208,12 @@ object SettingsStore {
             keepExif = prefs.getBoolean(KEY_KEEP_EXIF, false),
             appendMinSuffix = prefs.getBoolean(KEY_MIN_SUFFIX, false),
             autoSqueezeIncoming = prefs.getBoolean(KEY_AUTO_INCOMING, false),
+            transferDestination = TransferDestination.entries.firstOrNull {
+                it.name == prefs.getString(KEY_TRANSFER_DEST, TransferDestination.DOWNLOADS.name)
+            } ?: TransferDestination.DOWNLOADS,
+            customTransferTreeUri = prefs.getString(KEY_TRANSFER_TREE_URI, "") ?: "",
+            customTransferFolderLabel = prefs.getString(KEY_TRANSFER_TREE_LABEL, "") ?: "",
+            lanUseTls = prefs.getBoolean(KEY_LAN_USE_TLS, true),
         )
     }
 
@@ -218,6 +232,10 @@ object SettingsStore {
             .putBoolean(KEY_KEEP_EXIF, prefsData.keepExif)
             .putBoolean(KEY_MIN_SUFFIX, prefsData.appendMinSuffix)
             .putBoolean(KEY_AUTO_INCOMING, prefsData.autoSqueezeIncoming)
+            .putString(KEY_TRANSFER_DEST, prefsData.transferDestination.name)
+            .putString(KEY_TRANSFER_TREE_URI, prefsData.customTransferTreeUri)
+            .putString(KEY_TRANSFER_TREE_LABEL, prefsData.customTransferFolderLabel)
+            .putBoolean(KEY_LAN_USE_TLS, prefsData.lanUseTls)
             .apply()
     }
 

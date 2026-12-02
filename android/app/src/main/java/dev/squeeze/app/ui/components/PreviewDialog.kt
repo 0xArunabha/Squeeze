@@ -44,12 +44,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.CompareArrows
-import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.DocumentScanner
-import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -211,7 +206,7 @@ fun ResultPreviewDialog(
                         },
                     ) {
                         Icon(
-                            Icons.Rounded.DocumentScanner,
+                            AppIcons.Rounded.DocumentScanner,
                             contentDescription = "Extract OCR text",
                             tint = if (showOcrPanel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -349,7 +344,7 @@ fun ResultPreviewDialog(
                                         ) {
                                             Box(contentAlignment = Alignment.Center) {
                                                 Icon(
-                                                    Icons.AutoMirrored.Rounded.CompareArrows,
+                                                    AppIcons.AutoMirrored.Rounded.CompareArrows,
                                                     contentDescription = "Drag to compare",
                                                     tint = MaterialTheme.colorScheme.onPrimary,
                                                     modifier = Modifier.size(18.dp),
@@ -412,7 +407,7 @@ fun ResultPreviewDialog(
                                                 Toast.makeText(context, "Copied extracted text", Toast.LENGTH_SHORT).show()
                                             },
                                         ) {
-                                            Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Icon(AppIcons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                                             Spacer(Modifier.width(4.dp))
                                             Text("Copy")
                                         }
@@ -462,7 +457,7 @@ fun ResultPreviewDialog(
                             .height(50.dp),
                         shape = RoundedCornerShape(16.dp),
                     ) {
-                        Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null)
+                        Icon(AppIcons.AutoMirrored.Rounded.OpenInNew, contentDescription = null)
                         Spacer(Modifier.width(4.dp))
                         Text("Open")
                     }
@@ -473,7 +468,7 @@ fun ResultPreviewDialog(
                             .height(50.dp),
                         shape = RoundedCornerShape(16.dp),
                     ) {
-                        Icon(Icons.Rounded.Download, contentDescription = null)
+                        Icon(AppIcons.Rounded.Download, contentDescription = null)
                         Spacer(Modifier.width(4.dp))
                         Text("Save")
                     }

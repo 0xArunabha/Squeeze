@@ -1,5 +1,6 @@
 package dev.squeeze.app
 
+import java.util.concurrent.CancellationException
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -69,8 +70,10 @@ object SizeUtils {
         maxBytes: Long,
         minQ: Int = 20,
         maxQ: Int = 95,
+        isCancelled: () -> Boolean = { false },
         encode: (Int) -> ByteArray,
     ): BudgetFitResult {
+        if (isCancelled()) throw CancellationException("Cancelled by user")
         val highPayload = encode(maxQ)
         if (highPayload.size <= maxBytes) {
             return BudgetFitResult(highPayload, maxQ, fitted = true)
@@ -82,6 +85,7 @@ object SizeUtils {
         var hi = maxQ - 1
 
         while (lo <= hi) {
+            if (isCancelled()) throw CancellationException("Cancelled by user")
             val mid = (lo + hi) / 2
             val candidate = encode(mid)
             if (candidate.size <= maxBytes) {

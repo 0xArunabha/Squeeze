@@ -47,19 +47,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AutoAwesome
+import dev.squeeze.app.ui.components.AppIcons
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.ChevronRight
-import androidx.compose.material.icons.rounded.Compress
-import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.FolderZip
-import androidx.compose.material.icons.rounded.Pages
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
-import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material.icons.rounded.Visibility
-import androidx.compose.material.icons.rounded.VisibilityOff
-import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -71,6 +62,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LargeTopAppBar
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -78,6 +70,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -101,14 +94,20 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.squeeze.app.BatchSummary
 import dev.squeeze.app.BuildConfig
+import dev.squeeze.app.DirectHotspotController
+import dev.squeeze.app.HistoryStore
 import dev.squeeze.app.InputItem
 import dev.squeeze.app.InputKind
 import dev.squeeze.app.InputOrigin
 import dev.squeeze.app.InputStaging
 import dev.squeeze.app.OutputTarget
 import dev.squeeze.app.PdfSplitMode
+import dev.squeeze.app.PdfToolKind
 import dev.squeeze.app.ScanFilter
 import dev.squeeze.app.SettingsStore
 import dev.squeeze.app.SizeUtils
@@ -122,6 +121,7 @@ import dev.squeeze.app.ui.components.LanDropDialog
 import dev.squeeze.app.ui.components.LiveScannerOverlay
 import dev.squeeze.app.ui.components.MediaThumbnail
 import dev.squeeze.app.ui.components.PdfPagePickerDialog
+import dev.squeeze.app.ui.components.PdfToolboxSection
 import dev.squeeze.app.ui.components.ProcessedDocsSection
 import dev.squeeze.app.ui.components.QueueFocusBlock
 import dev.squeeze.app.ui.components.ResultPreviewDialog
@@ -136,6 +136,7 @@ import kotlin.math.roundToInt
 
 private enum class AppSection(val label: String) {
     COMPRESS("Compress"),
+    TOOLS("Tools"),
     RECORDS("Records"),
 }
 
@@ -185,7 +186,49 @@ fun SqueezeScreen(vm: SqueezeViewModel) {
     var pagePickerItem by remember { mutableStateOf<InputItem?>(null) }
     var passwordPromptItem by remember { mutableStateOf<InputItem?>(null) }
     var runAfterUnlock by remember { mutableStateOf(false) }
+    var unlockForTool by remember { mutableStateOf(false) }
     var pendingCameraFile by remember { mutableStateOf<File?>(null) }
+
+    fun saveItemsToDownloads(chosen: List<SqueezeResultItem>) {
+        if (chosen.isEmpty()) return
+        scope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching { SqueezeEngine.saveToDownloads(context, chosen) }
+            }
+            outcome.onSuccess { count ->
+                vm.markResultItemsSaved(chosen)
+                Toast.makeText(
+                    context,
+                    "Saved $count file(s) to Downloads/Squeeze",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }.onFailure { err ->
+                Toast.makeText(
+                    context,
+                    "Could not save: ${err.message}",
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+        }
+    }
+
+    fun shareZipItems(chosen: List<SqueezeResultItem>) {
+        if (chosen.isEmpty()) return
+        scope.launch {
+            runCatching { vm.buildZipFile(chosen) }
+                .onSuccess { zipFile ->
+                    val shareZip = SqueezeEngine.buildShareSingleFileIntent(
+                        context,
+                        zipFile,
+                        "application/zip",
+                    )
+                    context.startActivity(Intent.createChooser(shareZip, "Share ZIP bundle"))
+                }
+                .onFailure { err ->
+                    Toast.makeText(context, "ZIP error: ${err.message}", Toast.LENGTH_SHORT).show()
+                }
+        }
+    }
 
     LaunchedEffect(vm.autoShareTriggerCount) {
         if (vm.autoShareTriggerCount > 0) {
@@ -205,6 +248,66 @@ fun SqueezeScreen(vm: SqueezeViewModel) {
         wasProcessing = isProcessing
     }
 
+    LaunchedEffect(vm.noticeMessage) {
+        val msg = vm.noticeMessage ?: return@LaunchedEffect
+        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+        vm.consumeNotice()
+    }
+
+    var unlockedCheckSuppressOnStop by remember { mutableStateOf(false) }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> {
+                    if (vm.lanDropUrl != null && !unlockedCheckSuppressOnStop) {
+                        showLanDropDialog = false
+                        vm.stopLanDrop()
+                    }
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    if (unlockedCheckSuppressOnStop) {
+                        unlockedCheckSuppressOnStop = false
+                        vm.refreshLanEndpoints()
+                    }
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val customFolderPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree(),
+    ) { treeUri ->
+        unlockedCheckSuppressOnStop = false
+        if (treeUri != null) {
+            runCatching {
+                val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                context.contentResolver.takePersistableUriPermission(treeUri, flags)
+            }
+            val label = treeUri.lastPathSegment
+                ?.substringAfter(':')
+                ?.ifBlank { "Custom folder" }
+                ?: "Custom folder"
+            vm.updateCustomTransferFolder(treeUri, label)
+            Toast.makeText(context, "Transfers will save to $label", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val hotspotPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { results ->
+        unlockedCheckSuppressOnStop = false
+        if (results.values.all { it }) {
+            vm.startLocalHotspot()
+        } else {
+            Toast.makeText(context, "Nearby Wi-Fi permission needed for direct hotspot", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     val imagePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments(),
     ) { uris ->
@@ -215,6 +318,18 @@ fun SqueezeScreen(vm: SqueezeViewModel) {
         ActivityResultContracts.OpenMultipleDocuments(),
     ) { uris ->
         if (uris.isNotEmpty()) vm.addUris(uris, origin = InputOrigin.PDF_FILES)
+    }
+
+    val toolPdfPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) vm.addToolUris(uris)
+    }
+
+    val toolImagePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) vm.addToolUris(uris)
     }
 
     val systemCameraLauncher = rememberLauncherForActivityResult(
@@ -363,7 +478,7 @@ fun SqueezeScreen(vm: SqueezeViewModel) {
             },
             bottomBar = {
                 AnimatedVisibility(
-                    visible = activeSection == AppSection.COMPRESS && (inputs.isNotEmpty() || isProcessing),
+                    visible = (activeSection == AppSection.COMPRESS && inputs.isNotEmpty()) || isProcessing,
                     enter = expandVertically(
                         animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
                     ) + fadeIn(),
@@ -371,12 +486,14 @@ fun SqueezeScreen(vm: SqueezeViewModel) {
                 ) {
                     StickyActionBar(
                         isProcessing = isProcessing,
+                        isCancelling = vm.isCancelling,
                         progressFraction = vm.progressFraction,
                         progressText = vm.progressText,
                         fileCount = inputs.size,
                         totalInputBytes = totalInputBytes,
                         estimatedBytes = vm.estimatedOutputBytes,
                         isEstimating = vm.isEstimating,
+                        onCancel = vm::cancelSqueeze,
                         onSqueeze = {
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                             triggerSqueeze()
@@ -407,58 +524,134 @@ fun SqueezeScreen(vm: SqueezeViewModel) {
                     transitionSpec = { fadeIn() togetherWith fadeOut() },
                     label = "workspaceSection",
                 ) { section ->
-                    if (section == AppSection.RECORDS) {
-                        ProcessedDocsSection(
-                            stats = stats,
-                            docs = docs,
-                            onPreviewDoc = { rec, file ->
-                                previewDocId = rec.id
-                                previewItem = SqueezeResultItem(
-                                    outputFile = file,
-                                    displayName = rec.outputName,
-                                    mimeType = rec.mimeType,
-                                    inputBytes = rec.inputBytes,
-                                    outputBytes = rec.outputBytes,
-                                    note = rec.note,
-                                    origin = rec.origin,
-                                    originDetail = rec.originDetail,
-                                    sourceNames = rec.sourceNames,
-                                )
-                            },
-                            onShareDoc = { rec, file ->
-                                val shareIntent = SqueezeEngine.buildShareSingleFileIntent(
-                                    context,
-                                    file,
-                                    rec.mimeType,
-                                )
-                                context.startActivity(Intent.createChooser(shareIntent, "Share ${rec.outputName}"))
-                            },
-                            onSaveDoc = { rec, file ->
-                                scope.launch {
-                                    val saved = withContext(Dispatchers.IO) {
-                                        runCatching {
-                                            SqueezeEngine.saveFileToDownloads(context, file, rec.outputName, rec.mimeType)
-                                        }.getOrDefault(false)
-                                    }
-                                    if (saved) {
-                                        vm.markRecordSaved(rec.id)
-                                    }
-                                    Toast.makeText(
+                    when (section) {
+                        AppSection.RECORDS -> {
+                            ProcessedDocsSection(
+                                stats = stats,
+                                docs = docs,
+                                onPreviewDoc = { rec, file ->
+                                    previewDocId = rec.id
+                                    previewItem = SqueezeResultItem(
+                                        outputFile = file,
+                                        displayName = rec.outputName,
+                                        mimeType = rec.mimeType,
+                                        inputBytes = rec.inputBytes,
+                                        outputBytes = rec.outputBytes,
+                                        note = rec.note,
+                                        origin = rec.origin,
+                                        originDetail = rec.originDetail,
+                                        sourceNames = rec.sourceNames,
+                                    )
+                                },
+                                onShareDoc = { rec, file ->
+                                    val shareIntent = SqueezeEngine.buildShareSingleFileIntent(
                                         context,
-                                        if (saved) "Saved ${rec.outputName} to Downloads/Squeeze" else "Could not save file",
-                                        Toast.LENGTH_SHORT,
-                                    ).show()
-                                }
-                            },
-                            onDeleteDoc = { rec -> vm.deleteProcessedDoc(rec.id) },
-                            onClearAll = {
-                                vm.clearHistory()
-                                Toast.makeText(context, "Cleared processed records", Toast.LENGTH_SHORT).show()
-                            },
-                            onStartSqueezing = { activeSection = AppSection.COMPRESS },
-                        )
-                    } else {
-                        Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                                        file,
+                                        rec.mimeType,
+                                    )
+                                    context.startActivity(Intent.createChooser(shareIntent, "Share ${rec.outputName}"))
+                                },
+                                onSaveDoc = { rec, file ->
+                                    scope.launch {
+                                        val saved = withContext(Dispatchers.IO) {
+                                            runCatching {
+                                                SqueezeEngine.saveFileToDownloads(context, file, rec.outputName, rec.mimeType)
+                                            }.getOrDefault(false)
+                                        }
+                                        if (saved) {
+                                            vm.markRecordSaved(rec.id)
+                                        }
+                                        Toast.makeText(
+                                            context,
+                                            if (saved) "Saved ${rec.outputName} to Downloads/Squeeze" else "Could not save file",
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                                },
+                                onDeleteDoc = { rec -> vm.deleteProcessedDoc(rec.id) },
+                                onClearAll = {
+                                    vm.clearHistory()
+                                    Toast.makeText(context, "Cleared processed records", Toast.LENGTH_SHORT).show()
+                                },
+                                onStartSqueezing = { activeSection = AppSection.COMPRESS },
+                            )
+                        }
+
+                        AppSection.TOOLS -> {
+                            val activeTool = vm.activePdfTool
+                            val hasMatchInCompress = if (activeTool == PdfToolKind.MERGE) {
+                                inputs.isNotEmpty()
+                            } else {
+                                inputs.any { it.kind == InputKind.PDF }
+                            }
+                            val recentPdfs = remember(docs.toList()) {
+                                docs.filter { it.isPdf && HistoryStore.existingFileFor(it) != null }
+                            }
+                            PdfToolboxSection(
+                                activeTool = activeTool,
+                                toolInputs = vm.toolInputs,
+                                compressQueueHasMatch = hasMatchInCompress,
+                                recentPdfDocs = recentPdfs,
+                                toolSummary = vm.toolSummary,
+                                isProcessing = isProcessing,
+                                onSelectTool = vm::selectPdfTool,
+                                onBackToGrid = vm::closePdfTool,
+                                onPickToolPdfs = { toolPdfPicker.launch(arrayOf("application/pdf")) },
+                                onPickToolImages = {
+                                    toolImagePicker.launch(
+                                        arrayOf("image/jpeg", "image/jpg", "image/png", "image/webp", "image/heic", "image/heif"),
+                                    )
+                                },
+                                onUseFromQueue = vm::useCompressQueueForTool,
+                                onUseRecentDoc = { rec ->
+                                    val existing = HistoryStore.existingFileFor(rec)
+                                    if (existing != null) {
+                                        vm.stageFileIntoTool(
+                                            file = existing,
+                                            displayName = rec.outputName,
+                                            mimeType = rec.mimeType,
+                                            replace = activeTool != PdfToolKind.MERGE,
+                                        )
+                                    }
+                                },
+                                onUnlockInput = { lockedItem ->
+                                    unlockForTool = true
+                                    runAfterUnlock = false
+                                    passwordPromptItem = lockedItem
+                                },
+                                onMoveInput = vm::moveToolInput,
+                                onRemoveInput = vm::removeToolInput,
+                                onClearInputs = vm::clearToolInputs,
+                                onRunTool = vm::runPdfTool,
+                                onPreviewResult = { previewItem = it },
+                                onShareResult = { res ->
+                                    val shareIntent = SqueezeEngine.buildShareIntent(context, listOf(res))
+                                    context.startActivity(Intent.createChooser(shareIntent, "Share ${res.displayName}"))
+                                },
+                                onSaveResult = { res -> saveItemsToDownloads(listOf(res)) },
+                                onSaveAllResults = ::saveItemsToDownloads,
+                                onShareZipResults = ::shareZipItems,
+                                onReuseOutputInTool = { res ->
+                                    vm.stageFileIntoTool(
+                                        file = res.outputFile,
+                                        displayName = res.displayName,
+                                        mimeType = res.mimeType,
+                                        replace = activeTool != PdfToolKind.MERGE,
+                                    )
+                                },
+                                onSendOutputToCompress = { res ->
+                                    vm.stageFileIntoCompress(
+                                        file = res.outputFile,
+                                        displayName = res.displayName,
+                                        mimeType = res.mimeType,
+                                    )
+                                    activeSection = AppSection.COMPRESS
+                                },
+                            )
+                        }
+
+                        AppSection.COMPRESS -> {
+                            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 AnimatedVisibility(
                     visible = vm.lanDropUrl != null,
                     enter = expandVertically() + fadeIn(),
@@ -486,7 +679,7 @@ fun SqueezeScreen(vm: SqueezeViewModel) {
                                 modifier = Modifier.weight(1f),
                             ) {
                                 Icon(
-                                    Icons.Rounded.Wifi,
+                                    AppIcons.Rounded.Wifi,
                                     contentDescription = null,
                                     tint = MaterialTheme.colorScheme.onPrimaryContainer,
                                     modifier = Modifier.size(18.dp),
@@ -500,15 +693,17 @@ fun SqueezeScreen(vm: SqueezeViewModel) {
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
-                                    val pinNote = if (vm.lanPinEnabled && vm.lanSessionPin.isNotEmpty()) {
+                                    val modeNote = if (prefs.lanUseTls) {
+                                        prefs.transferDestination.label
+                                    } else if (vm.lanPinEnabled && vm.lanSessionPin.isNotEmpty()) {
                                         "PIN ${vm.lanSessionPin}"
                                     } else {
                                         "Tap for QR"
                                     }
                                     val recLabel = if (vm.lanDropReceivedCount > 0) {
-                                        "${vm.lanDropReceivedCount} received • $pinNote"
+                                        "${vm.lanDropReceivedCount} received • $modeNote"
                                     } else {
-                                        "$pinNote • Tap for QR code"
+                                        "$modeNote • Tap for QR & CLI"
                                     }
                                     Text(
                                         recLabel,
@@ -537,9 +732,17 @@ fun SqueezeScreen(vm: SqueezeViewModel) {
                     },
                     label = "emptyOrQueue",
                 ) { isEmpty ->
+                    val supportedImageMimes = arrayOf(
+                        "image/jpeg",
+                        "image/jpg",
+                        "image/png",
+                        "image/webp",
+                        "image/heic",
+                        "image/heif",
+                    )
                     if (isEmpty) {
                         EmptyPickerBlock(
-                            onPickImages = { imagePicker.launch(arrayOf("image/*")) },
+                            onPickImages = { imagePicker.launch(supportedImageMimes) },
                             onPickPdfs = { pdfPicker.launch(arrayOf("application/pdf")) },
                             onScanCamera = ::launchLiveOrFallbackScanner,
                             onOpenLanDrop = { showLanDropDialog = true },
@@ -549,7 +752,7 @@ fun SqueezeScreen(vm: SqueezeViewModel) {
                             inputs = inputs,
                             showMergeOrder = prefs.target == OutputTarget.PDF && inputs.size > 1,
                             isProcessing = isProcessing,
-                            onPickImages = { imagePicker.launch(arrayOf("image/*")) },
+                            onPickImages = { imagePicker.launch(supportedImageMimes) },
                             onPickPdfs = { pdfPicker.launch(arrayOf("application/pdf")) },
                             onScanCamera = ::launchLiveOrFallbackScanner,
                             onOpenLanDrop = { showLanDropDialog = true },
@@ -604,7 +807,7 @@ fun SqueezeScreen(vm: SqueezeViewModel) {
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                                 modifier = Modifier.height(34.dp),
                             ) {
-                                Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Icon(AppIcons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(15.dp))
                                 Spacer(Modifier.width(5.dp))
                                 Text(
                                     activeWorkflow?.name ?: "Workflows",
@@ -652,7 +855,7 @@ fun SqueezeScreen(vm: SqueezeViewModel) {
                                     shape = RoundedCornerShape(14.dp),
                                     modifier = Modifier.height(54.dp),
                                 ) {
-                                    Icon(Icons.Rounded.Pages, contentDescription = null)
+                                    Icon(AppIcons.Rounded.Pages, contentDescription = null)
                                     Spacer(Modifier.width(4.dp))
                                     Text("Pick")
                                 }
@@ -701,7 +904,7 @@ fun SqueezeScreen(vm: SqueezeViewModel) {
                                 modifier = Modifier.weight(1f),
                             ) {
                                 Icon(
-                                    Icons.Rounded.Tune,
+                                    AppIcons.Rounded.Tune,
                                     contentDescription = null,
                                     tint = MaterialTheme.colorScheme.primary,
                                     modifier = Modifier.size(18.dp),
@@ -722,7 +925,7 @@ fun SqueezeScreen(vm: SqueezeViewModel) {
                                 }
                             }
                             Icon(
-                                Icons.Rounded.ChevronRight,
+                                AppIcons.Rounded.ChevronRight,
                                 contentDescription = "Open customization options",
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -756,49 +959,17 @@ fun SqueezeScreen(vm: SqueezeViewModel) {
                                 }
                             },
                             onSaveSelected = {
-                                val chosen = vm.selectedResults()
-                                scope.launch {
-                                    val outcome = withContext(Dispatchers.IO) {
-                                        runCatching { SqueezeEngine.saveToDownloads(context, chosen) }
-                                    }
-                                    outcome.onSuccess { count ->
-                                        vm.markResultItemsSaved(chosen)
-                                        Toast.makeText(
-                                            context,
-                                            "Saved $count file(s) to Downloads/Squeeze",
-                                            Toast.LENGTH_SHORT,
-                                        ).show()
-                                    }.onFailure { err ->
-                                        Toast.makeText(
-                                            context,
-                                            "Could not save: ${err.message}",
-                                            Toast.LENGTH_LONG,
-                                        ).show()
-                                    }
-                                }
+                                saveItemsToDownloads(vm.selectedResults())
                             },
                             onShareZip = {
-                                val chosen = vm.selectedResults()
-                                scope.launch {
-                                    runCatching { vm.buildZipFile(chosen) }
-                                        .onSuccess { zipFile ->
-                                            val shareZip = SqueezeEngine.buildShareSingleFileIntent(
-                                                context,
-                                                zipFile,
-                                                "application/zip",
-                                            )
-                                            context.startActivity(Intent.createChooser(shareZip, "Share ZIP bundle"))
-                                        }
-                                        .onFailure { err ->
-                                            Toast.makeText(context, "ZIP error: ${err.message}", Toast.LENGTH_SHORT).show()
-                                        }
-                                }
+                                shareZipItems(vm.selectedResults())
                             },
                         )
                     }
                 }
                         }
                     }
+                }
                 }
 
                 Text(
@@ -947,11 +1118,53 @@ fun SqueezeScreen(vm: SqueezeViewModel) {
         LanDropDialog(
             serverUrl = vm.lanDropUrl,
             qrUrl = vm.lanDropQrUrl,
+            alternativeUrls = vm.lanAlternativeUrls,
+            endpoints = vm.lanEndpoints,
+            useTls = prefs.lanUseTls,
+            certShortFingerprint = vm.lanCertShortFingerprint,
+            mdnsName = vm.lanMdnsName,
+            destination = prefs.transferDestination,
+            customFolderLabel = prefs.customTransferFolderLabel,
+            hotspotStatus = vm.hotspotStatus,
+            receivedTransfers = vm.receivedTransfers.toList(),
             serverError = vm.lanDropError,
             receivedCount = vm.lanDropReceivedCount,
             pinEnabled = vm.lanPinEnabled,
             sessionPin = vm.lanSessionPin,
+            onToggleTlsMode = vm::updateLanUseTls,
             onTogglePin = vm::updateLanPinEnabled,
+            onSelectDestination = vm::updateTransferDestination,
+            onPickCustomFolder = {
+                unlockedCheckSuppressOnStop = true
+                customFolderPicker.launch(null)
+            },
+            onToggleLocalHotspot = {
+                if (vm.hotspotStatus.active) {
+                    vm.stopLocalHotspot()
+                } else if (vm.hotspotController.hasHotspotPermission()) {
+                    vm.startLocalHotspot()
+                } else {
+                    unlockedCheckSuppressOnStop = true
+                    hotspotPermissionLauncher.launch(vm.hotspotController.requiredPermissions())
+                }
+            },
+            onOpenTetherSettings = {
+                unlockedCheckSuppressOnStop = true
+                if (!DirectHotspotController.openTetherSettings(context)) {
+                    unlockedCheckSuppressOnStop = false
+                    Toast.makeText(context, "Open system Hotspot or USB Tethering settings", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onRefreshNetwork = vm::refreshLanEndpoints,
+            onCompressTransfer = { entry ->
+                val ok = vm.stageReceivedTransferIntoCompress(entry)
+                if (ok) {
+                    showLanDropDialog = false
+                    activeSection = AppSection.COMPRESS
+                } else {
+                    Toast.makeText(context, "File is no longer accessible", Toast.LENGTH_SHORT).show()
+                }
+            },
             onStartServer = vm::startLanDropIfNeeded,
             onStopServer = vm::stopLanDrop,
             onDismiss = { showLanDropDialog = false },
@@ -995,13 +1208,20 @@ fun SqueezeScreen(vm: SqueezeViewModel) {
             onDismiss = {
                 passwordPromptItem = null
                 runAfterUnlock = false
+                unlockForTool = false
             },
             onUnlock = { pwd ->
-                val ok = vm.unlockPdf(locked.id, pwd)
+                val ok = if (unlockForTool) {
+                    vm.unlockToolPdf(locked.id, pwd)
+                } else {
+                    vm.unlockPdf(locked.id, pwd)
+                }
                 if (ok) {
+                    val triggerNow = runAfterUnlock && !unlockForTool
                     passwordPromptItem = null
-                    if (runAfterUnlock) {
-                        runAfterUnlock = false
+                    runAfterUnlock = false
+                    unlockForTool = false
+                    if (triggerNow) {
                         triggerSqueeze()
                     }
                 }
@@ -1345,7 +1565,7 @@ private fun ResultsBlock(
                             .height(50.dp),
                         shape = RoundedCornerShape(16.dp),
                     ) {
-                        Icon(Icons.Rounded.Download, contentDescription = null)
+                        Icon(AppIcons.Rounded.Download, contentDescription = null)
                         Spacer(Modifier.width(6.dp))
                         Text(
                             if (multiItem && selectedCount < summary.items.size) "Save ($selectedCount)" else "Save",
@@ -1358,7 +1578,7 @@ private fun ResultsBlock(
                             modifier = Modifier.height(50.dp),
                             shape = RoundedCornerShape(16.dp),
                         ) {
-                            Icon(Icons.Rounded.FolderZip, contentDescription = "Share as ZIP")
+                            Icon(AppIcons.Rounded.FolderZip, contentDescription = "Share as ZIP")
                             Spacer(Modifier.width(4.dp))
                             Text("ZIP", fontWeight = FontWeight.SemiBold)
                         }
@@ -1478,6 +1698,27 @@ private fun ResultsBlock(
                 }
             }
 
+            if (summary.warnings.isNotEmpty()) {
+                Surface(
+                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        summary.warnings.forEach { warn ->
+                            Text(
+                                warn,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            )
+                        }
+                    }
+                }
+            }
+
             if (summary.errors.isNotEmpty()) {
                 Surface(
                     color = MaterialTheme.colorScheme.errorContainer,
@@ -1505,12 +1746,14 @@ private fun ResultsBlock(
 @Composable
 private fun StickyActionBar(
     isProcessing: Boolean,
+    isCancelling: Boolean,
     progressFraction: Float,
     progressText: String,
     fileCount: Int,
     totalInputBytes: Long,
     estimatedBytes: Long?,
     isEstimating: Boolean,
+    onCancel: () -> Unit,
     onSqueeze: () -> Unit,
 ) {
     val smoothProgress by animateFloatAsState(
@@ -1540,13 +1783,33 @@ private fun StickyActionBar(
                         .height(8.dp)
                         .clip(RoundedCornerShape(999.dp)),
                 )
-                Text(
-                    "Squeezing $progressText",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        if (isCancelling) "Cancelling..." else "Squeezing $progressText",
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    OutlinedButton(
+                        onClick = onCancel,
+                        enabled = !isCancelling,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Text(
+                            if (isCancelling) "Cancelling" else "Cancel",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
             } else {
                 val estLabel = when {
                     isEstimating -> "Estimating output size..."
@@ -1584,7 +1847,7 @@ private fun StickyActionBar(
                         .height(56.dp),
                     shape = RoundedCornerShape(18.dp),
                 ) {
-                    Icon(Icons.Rounded.Compress, contentDescription = null)
+                    Icon(AppIcons.Rounded.Compress, contentDescription = null)
                     Spacer(Modifier.width(8.dp))
                     Text(
                         "Squeeze $fileCount file${if (fileCount == 1) "" else "s"}$sizeSuffix",
@@ -1800,7 +2063,7 @@ private fun PdfPasswordDialog(
                     trailingIcon = {
                         IconButton(onClick = { visible = !visible }) {
                             Icon(
-                                if (visible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                if (visible) AppIcons.Rounded.VisibilityOff else AppIcons.Rounded.Visibility,
                                 contentDescription = if (visible) "Hide password" else "Show password",
                             )
                         }

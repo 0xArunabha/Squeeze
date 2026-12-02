@@ -12,13 +12,16 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.squeeze.app.ui.components.ScannedPageDraft
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileInputStream
 
 class SqueezeViewModel(application: Application) : AndroidViewModel(application) {
     private val appContext = application.applicationContext
@@ -47,7 +50,11 @@ class SqueezeViewModel(application: Application) : AndroidViewModel(application)
 
     var isProcessing by mutableStateOf(false)
         private set
+    var isCancelling by mutableStateOf(false)
+        private set
     var isSuggestingName by mutableStateOf(false)
+        private set
+    var noticeMessage by mutableStateOf<String?>(null)
         private set
     var progressFraction by mutableFloatStateOf(0f)
         private set
@@ -71,6 +78,16 @@ class SqueezeViewModel(application: Application) : AndroidViewModel(application)
         private set
     var lanDropQrUrl by mutableStateOf<String?>(null)
         private set
+    var lanAlternativeUrls by mutableStateOf<List<String>>(emptyList())
+        private set
+    var lanEndpoints by mutableStateOf<List<NetworkEndpointInfo>>(emptyList())
+        private set
+    var lanCertShortFingerprint by mutableStateOf("")
+        private set
+    var lanPairingKey by mutableStateOf("")
+        private set
+    var lanMdnsName by mutableStateOf<String?>(null)
+        private set
     var lanDropError by mutableStateOf<String?>(null)
         private set
     var lanDropReceivedCount by mutableIntStateOf(0)
@@ -78,6 +95,15 @@ class SqueezeViewModel(application: Application) : AndroidViewModel(application)
     var lanPinEnabled by mutableStateOf(true)
         private set
     var lanSessionPin by mutableStateOf("")
+        private set
+    var hotspotStatus by mutableStateOf(HotspotStatus())
+        private set
+    val receivedTransfers = mutableStateListOf<ReceivedTransferEntry>()
+
+    var activePdfTool by mutableStateOf<PdfToolKind?>(null)
+        private set
+    val toolInputs = mutableStateListOf<InputItem>()
+    var toolSummary by mutableStateOf<BatchSummary?>(null)
         private set
 
     @Volatile
@@ -91,14 +117,36 @@ class SqueezeViewModel(application: Application) : AndroidViewModel(application)
     )
 
     private var lanDropServer: LanDropServer? = null
+    private val mdnsAdvertiser = LanMdnsAdvertiser(appContext)
+    val hotspotController = DirectHotspotController(appContext)
     private var activeJob: Job? = null
     private var estimateJob: Job? = null
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
-            InputStaging.pruneOldStagedFiles(appContext)
+            InputStaging.pruneOldStagedFiles(
+                context = appContext,
+                protectedPaths = currentProtectedCachePaths(),
+            )
             PdfBoxOptimizer.ensureInit(appContext)
             refreshCacheSize()
+        }
+    }
+
+    fun consumeNotice() {
+        noticeMessage = null
+    }
+
+    private fun currentProtectedCachePaths(): Set<String> = buildSet {
+        inputs.forEach { add(it.stagedFile.absolutePath) }
+        toolInputs.forEach { add(it.stagedFile.absolutePath) }
+        summary?.items?.forEach { item ->
+            add(item.outputFile.absolutePath)
+            item.outputFile.parentFile?.let { add(it.absolutePath) }
+        }
+        toolSummary?.items?.forEach { item ->
+            add(item.outputFile.absolutePath)
+            item.outputFile.parentFile?.let { add(it.absolutePath) }
         }
     }
 
@@ -167,8 +215,17 @@ class SqueezeViewModel(application: Application) : AndroidViewModel(application)
 
         val effectiveOrigin = origin ?: if (fromExternalShare) InputOrigin.SHARED_APP else null
         viewModelScope.launch {
-            val staged = withContext(Dispatchers.IO) {
-                pending.mapNotNull { uri -> InputStaging.stageUri(appContext, uri, effectiveOrigin) }
+            val outcomes = withContext(Dispatchers.IO) {
+                pending.map { uri -> InputStaging.stageUriDetailed(appContext, uri, effectiveOrigin) }
+            }
+            val staged = outcomes.filterIsInstance<StageResult.Accepted>().map { it.item }
+            val rejected = outcomes.filterIsInstance<StageResult.Rejected>()
+            if (rejected.isNotEmpty()) {
+                noticeMessage = if (rejected.size == 1) {
+                    "Skipped ${rejected.first().fileName}: ${rejected.first().reason}"
+                } else {
+                    "Skipped ${rejected.size} unsupported file(s): ${rejected.first().reason}"
+                }
             }
             val currentUris = inputs.map { it.sourceUri }.toHashSet()
             var addedAny = false
@@ -234,15 +291,35 @@ class SqueezeViewModel(application: Application) : AndroidViewModel(application)
     }
 
     suspend fun receiveLanFileSync(tempFile: File, displayName: String, mimeType: String): Boolean {
-        val staged = InputStaging.stageLocalFile(appContext, tempFile, displayName, mimeType) ?: return false
-        withContext(Dispatchers.Main) {
-            inputs.add(staged)
-            summary = null
-            selectedResultPaths.clear()
-            refreshCacheSizeAsync()
-            scheduleEstimate()
+        return when (
+            val outcome = InputStaging.stageLocalFileDetailed(
+                context = appContext,
+                sourceFile = tempFile,
+                displayName = displayName,
+                mimeTypeHint = mimeType,
+                origin = InputOrigin.LAN_DROP,
+                originDetail = InputOrigin.LAN_DROP.emptyBadge,
+                moveSource = true,
+            )
+        ) {
+            is StageResult.Rejected -> {
+                withContext(Dispatchers.Main) {
+                    noticeMessage = "Skipped ${outcome.fileName}: ${outcome.reason}"
+                }
+                false
+            }
+
+            is StageResult.Accepted -> {
+                withContext(Dispatchers.Main) {
+                    inputs.add(outcome.item)
+                    summary = null
+                    selectedResultPaths.clear()
+                    refreshCacheSizeAsync()
+                    scheduleEstimate()
+                }
+                true
+            }
         }
-        return true
     }
 
     fun suggestPdfName(onNoResult: () -> Unit = {}) {
@@ -339,20 +416,15 @@ class SqueezeViewModel(application: Application) : AndroidViewModel(application)
 
     fun startLanDropIfNeeded() {
         if (lanDropServer != null && lanDropUrl != null) return
-        stopLanDrop()
+        stopLanServerOnly()
         refreshLanSnapshot()
+        val treeUri = prefs.customTransferTreeUri.takeIf { it.isNotBlank() }?.let { runCatching { Uri.parse(it) }.getOrNull() }
         val server = LanDropServer(
             context = appContext,
             snapshotProvider = { cachedLanSnapshot },
             onFileReceived = { file, name, mime ->
                 runBlocking {
-                    val ok = receiveLanFileSync(file, name, mime)
-                    if (ok) {
-                        withContext(Dispatchers.Main) {
-                            lanDropReceivedCount++
-                        }
-                    }
-                    ok
+                    receiveLanFileSync(file, name, mime)
                 }
             },
             onTriggerSqueeze = {
@@ -364,16 +436,50 @@ class SqueezeViewModel(application: Application) : AndroidViewModel(application)
                 }
                 canRun
             },
+            onAutoStopped = {
+                viewModelScope.launch(Dispatchers.Main) {
+                    stopLanDrop()
+                    noticeMessage = "LAN Drop stopped after inactivity"
+                }
+            },
+            useTls = prefs.lanUseTls,
+            onTransferCompleted = { entry ->
+                viewModelScope.launch(Dispatchers.Main) {
+                    lanDropReceivedCount++
+                    receivedTransfers.add(0, entry)
+                    if (receivedTransfers.size > 40) {
+                        receivedTransfers.removeAt(receivedTransfers.lastIndex)
+                    }
+                    refreshLanSnapshot()
+                }
+            },
+            pullableFilesProvider = { buildPullableFilesList() },
         ).apply {
             pinEnabled = lanPinEnabled
+            transferDestination = prefs.transferDestination
+            customFolderUri = treeUri
         }
         runCatching { server.start() }
             .onSuccess { startedUrl ->
                 lanDropServer = server
                 lanDropUrl = startedUrl
                 lanDropQrUrl = server.qrUrl
+                lanAlternativeUrls = server.alternativeUrls
+                lanEndpoints = server.detectedEndpoints
+                lanCertShortFingerprint = server.certShortFingerprint
+                lanPairingKey = server.pairingKey
                 lanSessionPin = server.sessionPin
                 lanDropError = null
+                mdnsAdvertiser.start(
+                    port = server.listenPort,
+                    useTls = server.useTls,
+                    fingerprintSha256 = server.certFingerprintSha256,
+                    destinationLabel = prefs.transferDestination.label,
+                ) { svcName ->
+                    viewModelScope.launch(Dispatchers.Main) {
+                        lanMdnsName = svcName
+                    }
+                }
             }
             .onFailure { err ->
                 server.stop()
@@ -390,13 +496,178 @@ class SqueezeViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun stopLanDrop() {
+    fun updateLanUseTls(useTls: Boolean) {
+        if (prefs.lanUseTls == useTls) return
+        val next = prefs.copy(lanUseTls = useTls)
+        prefs = next
+        SettingsStore.save(appContext, next)
+        if (lanDropServer != null) {
+            stopLanServerOnly()
+            startLanDropIfNeeded()
+        }
+    }
+
+    fun updateTransferDestination(destination: TransferDestination) {
+        val next = prefs.copy(transferDestination = destination)
+        prefs = next
+        SettingsStore.save(appContext, next)
+        lanDropServer?.let { srv ->
+            srv.transferDestination = destination
+            srv.customFolderUri = next.customTransferTreeUri.takeIf { it.isNotBlank() }?.let { runCatching { Uri.parse(it) }.getOrNull() }
+        }
+    }
+
+    fun updateCustomTransferFolder(treeUri: Uri?, label: String) {
+        val next = prefs.copy(
+            transferDestination = if (treeUri != null) TransferDestination.CUSTOM_FOLDER else TransferDestination.DOWNLOADS,
+            customTransferTreeUri = treeUri?.toString().orEmpty(),
+            customTransferFolderLabel = label,
+        )
+        prefs = next
+        SettingsStore.save(appContext, next)
+        lanDropServer?.let { srv ->
+            srv.transferDestination = next.transferDestination
+            srv.customFolderUri = treeUri
+        }
+    }
+
+    fun refreshLanEndpoints() {
+        if (lanDropServer != null) {
+            stopLanServerOnly()
+            startLanDropIfNeeded()
+        }
+    }
+
+    fun startLocalHotspot() {
+        hotspotController.startLocalHotspot { status ->
+            viewModelScope.launch(Dispatchers.Main) {
+                hotspotStatus = status
+                if (status.active && lanDropServer != null) {
+                    delay(500)
+                    refreshLanEndpoints()
+                }
+            }
+        }
+    }
+
+    fun stopLocalHotspot() {
+        hotspotController.stop()
+        hotspotStatus = HotspotStatus()
+        if (lanDropServer != null) {
+            viewModelScope.launch(Dispatchers.Main) {
+                delay(250)
+                refreshLanEndpoints()
+            }
+        }
+    }
+
+    fun stageReceivedTransferIntoCompress(entry: ReceivedTransferEntry): Boolean {
+        val file = entry.localFile
+        if (file != null && file.exists()) {
+            stageFileIntoCompress(file, entry.name, entry.mimeType)
+            return true
+        }
+        val uriStr = entry.destinationUri ?: return false
+        val uri = runCatching { Uri.parse(uriStr) }.getOrNull() ?: return false
+        addUris(listOf(uri), origin = InputOrigin.LAN_DROP)
+        return true
+    }
+
+    private fun buildPullableFilesList(): List<PullableFileEntry> {
+        val list = mutableListOf<PullableFileEntry>()
+        val seenKeys = HashSet<String>()
+
+        summary?.items.orEmpty().forEachIndexed { idx, item ->
+            if (item.outputFile.exists()) {
+                val f = item.outputFile
+                seenKeys.add(f.absolutePath)
+                list.add(
+                    PullableFileEntry(
+                        id = "out_$idx",
+                        name = item.displayName,
+                        relativePath = "",
+                        sizeBytes = f.length(),
+                        mimeType = item.mimeType,
+                        source = "output",
+                        sha256 = null,
+                        openStream = { FileInputStream(f) },
+                    ),
+                )
+            }
+        }
+
+        processedDocs.toList().take(30).forEach { doc ->
+            val existing = HistoryStore.existingFileFor(doc)
+            if (existing != null && seenKeys.add(existing.absolutePath)) {
+                list.add(
+                    PullableFileEntry(
+                        id = "doc_${doc.id}",
+                        name = doc.outputName,
+                        relativePath = "",
+                        sizeBytes = existing.length(),
+                        mimeType = doc.mimeType,
+                        source = "record",
+                        sha256 = null,
+                        openStream = { FileInputStream(existing) },
+                    ),
+                )
+            }
+        }
+
+        receivedTransfers.toList().forEach { rec ->
+            val local = rec.localFile
+            val uriStr = rec.destinationUri
+            if (local?.exists() == true) {
+                list.add(
+                    PullableFileEntry(
+                        id = rec.id,
+                        name = rec.name,
+                        relativePath = rec.relativePath,
+                        sizeBytes = rec.sizeBytes,
+                        mimeType = rec.mimeType,
+                        source = "received",
+                        sha256 = rec.sha256,
+                        openStream = { FileInputStream(local) },
+                    ),
+                )
+            } else if (!uriStr.isNullOrBlank()) {
+                val uri = Uri.parse(uriStr)
+                list.add(
+                    PullableFileEntry(
+                        id = rec.id,
+                        name = rec.name,
+                        relativePath = rec.relativePath,
+                        sizeBytes = rec.sizeBytes,
+                        mimeType = rec.mimeType,
+                        source = "received",
+                        sha256 = rec.sha256,
+                        openStream = { runCatching { appContext.contentResolver.openInputStream(uri) }.getOrNull() },
+                    ),
+                )
+            }
+        }
+        return list
+    }
+
+    private fun stopLanServerOnly() {
+        mdnsAdvertiser.stop()
         runCatching { lanDropServer?.stop() }
         lanDropServer = null
         lanDropUrl = null
         lanDropQrUrl = null
+        lanAlternativeUrls = emptyList()
+        lanEndpoints = emptyList()
+        lanCertShortFingerprint = ""
+        lanPairingKey = ""
+        lanMdnsName = null
         lanSessionPin = ""
         lanDropError = null
+    }
+
+    fun stopLanDrop() {
+        stopLanServerOnly()
+        hotspotController.stop()
+        hotspotStatus = HotspotStatus()
     }
 
     private fun refreshLanSnapshot() {
@@ -417,6 +688,7 @@ class SqueezeViewModel(application: Application) : AndroidViewModel(application)
             progressFraction = progressFraction,
             progressText = progressText,
             canTriggerSqueeze = canSqueeze,
+            receivedTransfers = receivedTransfers.toList(),
         )
     }
 
@@ -459,7 +731,15 @@ class SqueezeViewModel(application: Application) : AndroidViewModel(application)
             isEstimating = true
             delay(280)
             val est = withContext(Dispatchers.IO) {
-                runCatching { SqueezeEngine.estimateOutputBytes(snapshot, config, appContext) }.getOrNull()
+                try {
+                    SqueezeEngine.estimateOutputBytes(snapshot, config, appContext)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Error) {
+                    throw err
+                } catch (_: Exception) {
+                    null
+                }
             }
             estimatedOutputBytes = est
             isEstimating = false
@@ -488,30 +768,255 @@ class SqueezeViewModel(application: Application) : AndroidViewModel(application)
         return items.filter { it.outputFile.absolutePath in selectedResultPaths }
     }
 
+    fun cancelSqueeze() {
+        if (!isProcessing) return
+        isCancelling = true
+        progressText = "Cancelling..."
+        activeJob?.cancel()
+        SqueezeForegroundService.stop(appContext)
+    }
+
+    fun selectPdfTool(tool: PdfToolKind) {
+        activePdfTool = tool
+        toolSummary = null
+        if (!tool.multiFile && toolInputs.size > 1) {
+            val firstPdf = toolInputs.firstOrNull { it.kind == InputKind.PDF }
+            toolInputs.clear()
+            if (firstPdf != null) toolInputs.add(firstPdf)
+        } else if (!tool.multiFile && toolInputs.any { it.kind != InputKind.PDF }) {
+            toolInputs.removeAll { it.kind != InputKind.PDF }
+        }
+    }
+
+    fun closePdfTool() {
+        activePdfTool = null
+    }
+
+    fun addToolUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val allowImages = activePdfTool == PdfToolKind.MERGE
+        viewModelScope.launch {
+            val outcomes = withContext(Dispatchers.IO) {
+                uris.map { uri -> InputStaging.stageUriDetailed(appContext, uri, InputOrigin.PDF_FILES) }
+            }
+            val accepted = outcomes.filterIsInstance<StageResult.Accepted>().map { it.item }
+            val rejected = outcomes.filterIsInstance<StageResult.Rejected>()
+            val filtered = if (allowImages) {
+                accepted
+            } else {
+                accepted.filter { it.kind == InputKind.PDF }
+            }
+            val wrongKindCount = accepted.size - filtered.size
+            when {
+                rejected.isNotEmpty() -> noticeMessage = "Skipped ${rejected.first().fileName}: ${rejected.first().reason}"
+                wrongKindCount > 0 -> noticeMessage = "Select a PDF file for this tool"
+            }
+            if (filtered.isEmpty()) return@launch
+            if (allowImages) {
+                val existing = toolInputs.map { it.sourceUri }.toHashSet()
+                filtered.filter { it.sourceUri !in existing }.forEach { toolInputs.add(it) }
+            } else {
+                toolInputs.clear()
+                toolInputs.add(filtered.first())
+            }
+            toolSummary = null
+            refreshCacheSizeAsync()
+        }
+    }
+
+    fun useCompressQueueForTool() {
+        val allowImages = activePdfTool == PdfToolKind.MERGE
+        val candidates = if (allowImages) inputs.toList() else inputs.filter { it.kind == InputKind.PDF }.take(1)
+        if (candidates.isEmpty()) {
+            noticeMessage = "No matching files in Compress queue"
+            return
+        }
+        if (allowImages) {
+            val existing = toolInputs.map { it.id }.toHashSet()
+            candidates.filter { it.id !in existing }.forEach { toolInputs.add(it) }
+        } else {
+            toolInputs.clear()
+            toolInputs.add(candidates.first())
+        }
+        toolSummary = null
+    }
+
+    fun stageFileIntoTool(file: File, displayName: String, mimeType: String, replace: Boolean) {
+        viewModelScope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                InputStaging.stageLocalFileDetailed(
+                    context = appContext,
+                    sourceFile = file,
+                    displayName = displayName,
+                    mimeTypeHint = mimeType,
+                    origin = InputOrigin.PDF_FILES,
+                    originDetail = activePdfTool?.badge ?: InputOrigin.PDF_FILES.emptyBadge,
+                    moveSource = false,
+                )
+            }
+            when (outcome) {
+                is StageResult.Rejected -> noticeMessage = "Skipped ${outcome.fileName}: ${outcome.reason}"
+                is StageResult.Accepted -> {
+                    if (replace) toolInputs.clear()
+                    toolInputs.add(outcome.item)
+                    toolSummary = null
+                    refreshCacheSizeAsync()
+                }
+            }
+        }
+    }
+
+    fun stageFileIntoCompress(file: File, displayName: String, mimeType: String) {
+        viewModelScope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                InputStaging.stageLocalFileDetailed(
+                    context = appContext,
+                    sourceFile = file,
+                    displayName = displayName,
+                    mimeTypeHint = mimeType,
+                    origin = InputOrigin.PDF_FILES,
+                    originDetail = InputOrigin.PDF_FILES.emptyBadge,
+                    moveSource = false,
+                )
+            }
+            when (outcome) {
+                is StageResult.Rejected -> noticeMessage = "Skipped ${outcome.fileName}: ${outcome.reason}"
+                is StageResult.Accepted -> {
+                    inputs.add(outcome.item)
+                    summary = null
+                    selectedResultPaths.clear()
+                    refreshCacheSizeAsync()
+                    scheduleEstimate()
+                    noticeMessage = "Added ${outcome.item.name} to Compress queue"
+                }
+            }
+        }
+    }
+
+    fun moveToolInput(from: Int, to: Int) {
+        if (from in toolInputs.indices && to in toolInputs.indices && from != to) {
+            val moved = toolInputs.removeAt(from)
+            toolInputs.add(to, moved)
+            toolSummary = null
+        }
+    }
+
+    fun removeToolInput(item: InputItem) {
+        toolInputs.remove(item)
+        toolSummary = null
+    }
+
+    fun clearToolInputs() {
+        toolInputs.clear()
+        toolSummary = null
+    }
+
+    suspend fun unlockToolPdf(itemId: String, password: String): Boolean {
+        val idx = toolInputs.indexOfFirst { it.id == itemId }
+        if (idx < 0) return false
+        val item = toolInputs[idx]
+        val valid = withContext(Dispatchers.IO) {
+            PdfBoxOptimizer.verifyPassword(appContext, item.stagedFile, password)
+        }
+        if (valid) {
+            toolInputs[idx] = item.copy(pdfPassword = password)
+        }
+        return valid
+    }
+
     fun runSqueeze(autoTriggerShare: Boolean = false) {
         if (inputs.isEmpty() || isProcessing) return
-        activeJob?.cancel()
-        isProcessing = true
-        summary = null
-        selectedResultPaths.clear()
-        progressFraction = 0f
-        progressText = "Starting..."
-        refreshLanSnapshot()
-
         val snapshot = inputs.toList()
         val config = currentConfig()
         val useService = snapshot.size >= 2 ||
             snapshot.any { it.kind == InputKind.PDF || it.sizeBytes > 2_000_000L } ||
             config.searchablePdf
 
+        launchProcessingJob(
+            inputCount = snapshot.size,
+            useService = useService,
+            clearPreviousSummary = {
+                summary = null
+                selectedResultPaths.clear()
+            },
+            runWork = { isCancelled, onProgress ->
+                SqueezeEngine.processBatch(
+                    context = appContext,
+                    inputs = snapshot,
+                    config = config,
+                    isCancelled = isCancelled,
+                    onProgress = onProgress,
+                )
+            },
+            onSuccess = { result ->
+                summary = result
+                selectedResultPaths.clear()
+                selectedResultPaths.addAll(result.items.map { it.outputFile.absolutePath })
+                if (autoTriggerShare && result.items.isNotEmpty()) {
+                    autoShareTriggerCount++
+                }
+            },
+            onCancelled = {
+                summary = null
+                selectedResultPaths.clear()
+                noticeMessage = "Compression cancelled"
+            },
+        )
+    }
+
+    fun runPdfTool(toolKind: PdfToolKind, request: PdfToolRequest) {
+        if (isProcessing) return
+        val inputCount = when (request) {
+            is PdfToolRequest.Merge -> request.inputs.size
+            else -> 1
+        }
+        launchProcessingJob(
+            inputCount = inputCount,
+            useService = true,
+            clearPreviousSummary = { toolSummary = null },
+            runWork = { isCancelled, onProgress ->
+                SqueezeEngine.runPdfTool(
+                    context = appContext,
+                    toolKind = toolKind,
+                    request = request,
+                    isCancelled = isCancelled,
+                    onProgress = onProgress,
+                )
+            },
+            onSuccess = { result ->
+                toolSummary = result
+            },
+            onCancelled = {
+                toolSummary = null
+                noticeMessage = "${toolKind.title} cancelled"
+            },
+        )
+    }
+
+    private fun launchProcessingJob(
+        inputCount: Int,
+        useService: Boolean,
+        clearPreviousSummary: () -> Unit,
+        runWork: (isCancelled: () -> Boolean, onProgress: (Int, Int, String) -> Unit) -> BatchSummary,
+        onSuccess: (BatchSummary) -> Unit,
+        onCancelled: () -> Unit,
+    ) {
+        activeJob?.cancel()
+        isProcessing = true
+        isCancelling = false
+        clearPreviousSummary()
+        progressFraction = 0f
+        progressText = "Starting..."
+        refreshLanSnapshot()
+
         if (useService) {
-            SqueezeForegroundService.updateProgress(appContext, 0, snapshot.size, "Starting...")
+            SqueezeForegroundService.updateProgress(appContext, 0, inputCount, "Starting...")
         }
 
         activeJob = viewModelScope.launch {
-            val result = try {
-                withContext(Dispatchers.IO) {
-                    SqueezeEngine.processBatch(appContext, snapshot, config) { done, total, label ->
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    runWork({ !isActive }) { done, total, label ->
                         val frac = if (total > 0) done.toFloat() / total else 0f
                         if (useService && done < total) {
                             SqueezeForegroundService.updateProgress(appContext, done, total, label)
@@ -523,33 +1028,38 @@ class SqueezeViewModel(application: Application) : AndroidViewModel(application)
                         }
                     }
                 }
+                onSuccess(result)
+
+                if (result.items.isNotEmpty()) {
+                    runCatching {
+                        withContext(Dispatchers.IO) {
+                            HistoryStore.recordRun(appContext, inputCount, result)
+                        }
+                    }.onSuccess { recorded ->
+                        lifetimeStats = recorded.stats
+                        historyRecords.clear()
+                        historyRecords.addAll(recorded.historyRecords)
+                        processedDocs.clear()
+                        processedDocs.addAll(recorded.processedDocs)
+                        lastBatchDocIdByOutputPath.clear()
+                        lastBatchDocIdByOutputPath.putAll(recorded.outputPathToDocId)
+                    }.onFailure { err ->
+                        noticeMessage = "Outputs ready (history not saved: ${err.message ?: err.javaClass.simpleName})"
+                    }
+                }
+                refreshCacheSizeAsync()
+            } catch (_: CancellationException) {
+                progressFraction = 0f
+                progressText = ""
+                onCancelled()
+                refreshCacheSizeAsync()
             } finally {
                 if (useService) {
                     SqueezeForegroundService.stop(appContext)
                 }
-            }
-            summary = result
-            selectedResultPaths.clear()
-            selectedResultPaths.addAll(result.items.map { it.outputFile.absolutePath })
-            isProcessing = false
-            refreshLanSnapshot()
-
-            if (result.items.isNotEmpty()) {
-                val recorded = withContext(Dispatchers.IO) {
-                    HistoryStore.recordRun(appContext, snapshot.size, result)
-                }
-                lifetimeStats = recorded.stats
-                historyRecords.clear()
-                historyRecords.addAll(recorded.historyRecords)
-                processedDocs.clear()
-                processedDocs.addAll(recorded.processedDocs)
-                lastBatchDocIdByOutputPath.clear()
-                lastBatchDocIdByOutputPath.putAll(recorded.outputPathToDocId)
-            }
-
-            refreshCacheSizeAsync()
-            if (autoTriggerShare && result.items.isNotEmpty()) {
-                autoShareTriggerCount++
+                isProcessing = false
+                isCancelling = false
+                refreshLanSnapshot()
             }
         }
     }
@@ -604,7 +1114,8 @@ class SqueezeViewModel(application: Application) : AndroidViewModel(application)
     )
 
     suspend fun buildZipFile(items: List<SqueezeResultItem>): File = withContext(Dispatchers.IO) {
-        val zipDest = File(appContext.cacheDir, "outputs/squeezed_bundle.zip")
+        val outDir = File(appContext.cacheDir, "outputs").apply { mkdirs() }
+        val zipDest = File(outDir, "squeezed_bundle.zip")
         ZipExporter.bundleOutputs(items, zipDest)
     }
 
@@ -618,7 +1129,9 @@ class SqueezeViewModel(application: Application) : AndroidViewModel(application)
 
     fun clearAllCache() {
         inputs.clear()
+        toolInputs.clear()
         summary = null
+        toolSummary = null
         selectedResultPaths.clear()
         pageRangeSpec = ""
         customPdfName = ""

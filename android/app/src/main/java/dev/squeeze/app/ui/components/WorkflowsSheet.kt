@@ -16,9 +16,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
@@ -88,7 +86,7 @@ fun WorkflowsSheet(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                    Icon(AppIcons.Rounded.AutoAwesome, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                     Text(
                         "Workflows",
                         style = MaterialTheme.typography.titleLarge,
@@ -222,7 +220,7 @@ private fun WorkflowRowCard(
             } else if (!workflow.isBuiltIn) {
                 IconButton(onClick = onDelete) {
                     Icon(
-                        Icons.Rounded.DeleteOutline,
+                        AppIcons.Rounded.DeleteOutline,
                         contentDescription = "Delete workflow",
                     )
                 }

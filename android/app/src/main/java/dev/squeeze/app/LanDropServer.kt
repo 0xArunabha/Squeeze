@@ -1,26 +1,36 @@
 package dev.squeeze.app
 
 import android.content.Context
+import android.net.Uri
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.FileOutputStream
+import java.io.FileInputStream
 import java.io.InputStream
-import java.net.Inet4Address
-import java.net.NetworkInterface
+import java.io.OutputStream
+import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Semaphore
+import java.util.concurrent.atomic.AtomicInteger
+import javax.net.ssl.SSLServerSocket
 
 data class LanQueueEntry(
     val name: String,
@@ -35,114 +45,425 @@ data class LanDropSnapshot(
     val progressFraction: Float,
     val progressText: String,
     val canTriggerSqueeze: Boolean,
+    val receivedTransfers: List<ReceivedTransferEntry> = emptyList(),
 )
 
+class PinRateLimiter(
+    private val maxFailures: Int = 5,
+    private val lockoutDurationMs: Long = 60_000L,
+) {
+    private data class FailureRecord(
+        val count: Int,
+        val lockedUntilMs: Long,
+    )
+
+    private val records = ConcurrentHashMap<String, FailureRecord>()
+
+    fun remainingLockoutMs(clientKey: String, nowMs: Long = System.currentTimeMillis()): Long {
+        val state = records[clientKey] ?: return 0L
+        return if (state.lockedUntilMs > nowMs) {
+            state.lockedUntilMs - nowMs
+        } else {
+            if (state.lockedUntilMs > 0L) records.remove(clientKey, state)
+            0L
+        }
+    }
+
+    fun recordFailure(clientKey: String, nowMs: Long = System.currentTimeMillis()): Long {
+        if (records.size > 256) {
+            records.entries.removeIf { (_, v) -> v.lockedUntilMs in 1..nowMs }
+        }
+        val prev = records[clientKey]
+        val baseCount = if (prev != null && prev.lockedUntilMs <= nowMs) {
+            if (prev.lockedUntilMs > 0L) 0 else prev.count
+        } else {
+            0
+        }
+        val nextCount = baseCount + 1
+        return if (nextCount >= maxFailures) {
+            val lockedUntil = nowMs + lockoutDurationMs
+            records[clientKey] = FailureRecord(nextCount, lockedUntil)
+            lockoutDurationMs
+        } else {
+            records[clientKey] = FailureRecord(nextCount, 0L)
+            0L
+        }
+    }
+
+    fun recordSuccess(clientKey: String) {
+        records.remove(clientKey)
+    }
+
+    fun clear() {
+        records.clear()
+    }
+}
+
 /**
- * Local-Wi-Fi HTTP/1.1 server for bidirectional file transfer between desktop browsers and Squeeze,
- * with optional 4-digit PIN authentication, upload completeness checks, and live phone status sync.
+ * Local-network HTTP/HTTPS server for superfast PC <-> Phone transfers:
+ * - Pinned self-signed TLS 1.2/1.3 + 256-bit one-time pairing key (for `squeeze send` / `squeeze pull` CLI & QR)
+ * - Optional HTTP browser fallback with 8-digit PIN, HttpOnly cookie, and brute-force lockout
+ * - Chunked parallel resumable upload sessions (`/api/v1/sessions`) with SHA-256 integrity checks
+ * - Range-resumable download endpoints (`/api/v1/files`)
+ * - Direct zero-copy storage streaming into Downloads/Squeeze, user SAF folder, or Squeeze queue
  */
 class LanDropServer(
     private val context: Context,
     private val snapshotProvider: () -> LanDropSnapshot,
     private val onFileReceived: (tempFile: File, displayName: String, mimeType: String) -> Boolean,
     private val onTriggerSqueeze: () -> Boolean,
+    private val onAutoStopped: (() -> Unit)? = null,
+    private val bindAddress: InetAddress? = null,
+    private val idleTimeoutMs: Long = DEFAULT_IDLE_TIMEOUT_MS,
+    var useTls: Boolean = true,
+    private val onTransferCompleted: ((ReceivedTransferEntry) -> Unit)? = null,
+    private val pullableFilesProvider: (() -> List<PullableFileEntry>)? = null,
 ) {
-    private var serverSocket: ServerSocket? = null
+    private val serverSockets = mutableListOf<ServerSocket>()
+    private var primaryHostAddress: String? = null
+    private var primaryPort: Int = 0
+    private var tlsMaterial: TlsServerMaterial? = null
     private var scope: CoroutineScope? = null
-    private var acceptJob: Job? = null
+    private val acceptJobs = mutableListOf<Job>()
+    private var idleJob: Job? = null
+
+    private val connectionSlots = Semaphore(MAX_CONCURRENT_CONNECTIONS)
+    private val activeConnections = AtomicInteger(0)
+    internal val rateLimiter = PinRateLimiter()
+    private val chunkManager = ChunkedTransferManager(context)
+    private val recentReceived = ConcurrentHashMap<String, ReceivedTransferEntry>()
+
+    @Volatile
+    private var lastActivityMs: Long = System.currentTimeMillis()
 
     @Volatile
     var pinEnabled: Boolean = true
 
-    val sessionPin: String = generateFourDigitPin()
+    @Volatile
+    var transferDestination: TransferDestination = TransferDestination.DOWNLOADS
+
+    @Volatile
+    var customFolderUri: Uri? = null
+
+    val sessionPin: String = generateSessionPin()
+    val pairingKey: String = generatePairingKey()
+
+    @Volatile
+    var detectedEndpoints: List<NetworkEndpointInfo> = emptyList()
+        private set
+
+    val certFingerprintSha256: String
+        get() = tlsMaterial?.fingerprintSha256Hex.orEmpty()
+
+    val certShortFingerprint: String
+        get() = tlsMaterial?.shortFingerprint.orEmpty()
+
+    val listenPort: Int
+        get() = primaryPort
 
     val baseUrl: String?
         get() {
-            val port = serverSocket?.localPort ?: return null
-            val ip = findLocalIpv4Address() ?: "127.0.0.1"
-            return "http://$ip:$port"
+            if (primaryPort <= 0) return null
+            val ip = primaryHostAddress ?: return null
+            val scheme = if (useTls) "https" else "http"
+            return "$scheme://$ip:$primaryPort"
+        }
+
+    val alternativeUrls: List<String>
+        get() {
+            if (primaryPort <= 0) return emptyList()
+            val scheme = if (useTls) "https" else "http"
+            return serverSockets.drop(1).mapNotNull { sock ->
+                val ip = sock.inetAddress?.hostAddress ?: return@mapNotNull null
+                "$scheme://$ip:${sock.localPort}"
+            }
         }
 
     val qrUrl: String?
         get() {
             val base = baseUrl ?: return null
-            return if (pinEnabled) "$base/?pin=$sessionPin" else base
+            return if (useTls) {
+                val fp = certFingerprintSha256
+                "$base/?key=$pairingKey&fp=$fp"
+            } else if (pinEnabled) {
+                "$base/?pin=$sessionPin"
+            } else {
+                base
+            }
         }
 
     fun start(): String {
         stop()
-        val socket = openListeningSocket()
-        serverSocket = socket
-        val serverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        scope = serverScope
-        acceptJob = serverScope.launch {
-            while (isActive && !socket.isClosed) {
-                val client = runCatching { socket.accept() }.getOrNull() ?: break
-                launch {
-                    runCatching { handleClient(client) }
-                        .also { runCatching { client.close() } }
+        rateLimiter.clear()
+        chunkManager.pruneExpired()
+        lastActivityMs = System.currentTimeMillis()
+
+        val targetBindList: List<NetworkEndpointInfo> = if (bindAddress != null) {
+            listOf(
+                NetworkEndpointInfo(
+                    ip = bindAddress.hostAddress ?: "127.0.0.1",
+                    interfaceName = "explicit",
+                    kind = NetworkLinkKind.LAN,
+                ),
+            )
+        } else {
+            val endpoints = TransferStorage.findAllNetworkEndpoints()
+            if (endpoints.isEmpty()) {
+                error("Connect to Wi-Fi, Hotspot, or USB tethering to start LAN Transfer")
+            }
+            endpoints.take(3)
+        }
+        detectedEndpoints = targetBindList
+
+        val tls = if (useTls) {
+            LanTlsCertManager.createSelfSignedMaterial(
+                sanIpAddresses = targetBindList.map { it.ip },
+                sanDnsNames = listOf("squeeze.local", "${safeDeviceHostLabel()}.local"),
+            )
+        } else {
+            null
+        }
+        tlsMaterial = tls
+
+        val primaryAddr = bindAddress ?: InetAddress.getByName(targetBindList.first().ip)
+        val primarySocket = openListeningSocket(primaryAddr, preferredPort = DEFAULT_START_PORT, tls = tls)
+        serverSockets.add(primarySocket)
+        primaryHostAddress = primaryAddr.hostAddress ?: targetBindList.first().ip
+        primaryPort = primarySocket.localPort
+
+        // Bind secondary active non-cellular endpoints (e.g. simultaneous USB Tether + Wi-Fi)
+        if (bindAddress == null) {
+            targetBindList.drop(1).forEach { ep ->
+                runCatching {
+                    val addr = InetAddress.getByName(ep.ip)
+                    val secSocket = openListeningSocket(addr, preferredPort = primaryPort, tls = tls)
+                    serverSockets.add(secSocket)
                 }
             }
         }
-        return baseUrl ?: "http://127.0.0.1:${socket.localPort}"
+
+        val serverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        scope = serverScope
+
+        serverSockets.forEach { socket ->
+            val job = serverScope.launch {
+                while (isActive && !socket.isClosed) {
+                    val client = runCatching { socket.accept() }.getOrNull() ?: break
+                    if (!connectionSlots.tryAcquire()) {
+                        runCatching {
+                            writeTextError(client.getOutputStream(), 503, "Too many active connections", closeConn = true)
+                        }
+                        runCatching { client.close() }
+                        continue
+                    }
+                    activeConnections.incrementAndGet()
+                    launch {
+                        try {
+                            runCatching { handleClientConnection(client) }
+                        } finally {
+                            runCatching { client.close() }
+                            activeConnections.decrementAndGet()
+                            connectionSlots.release()
+                        }
+                    }
+                }
+            }
+            acceptJobs.add(job)
+        }
+
+        if (idleTimeoutMs > 0L) {
+            idleJob = serverScope.launch {
+                while (isActive && serverSockets.any { !it.isClosed }) {
+                    delay(IDLE_POLL_INTERVAL_MS)
+                    val snap = runCatching { snapshotProvider() }.getOrNull()
+                    if (snap?.isProcessing == true || activeConnections.get() > 0) {
+                        lastActivityMs = System.currentTimeMillis()
+                        continue
+                    }
+                    if (System.currentTimeMillis() - lastActivityMs >= idleTimeoutMs) {
+                        stop()
+                        onAutoStopped?.invoke()
+                        break
+                    }
+                }
+            }
+        }
+
+        return baseUrl ?: "${if (useTls) "https" else "http"}://${primaryHostAddress ?: "127.0.0.1"}:$primaryPort"
     }
 
     fun stop() {
-        runCatching { acceptJob?.cancel() }
-        acceptJob = null
-        runCatching { serverSocket?.close() }
-        serverSocket = null
+        runCatching { idleJob?.cancel() }
+        idleJob = null
+        acceptJobs.forEach { runCatching { it.cancel() } }
+        acceptJobs.clear()
+        serverSockets.forEach { runCatching { it.close() } }
+        serverSockets.clear()
+        primaryHostAddress = null
+        primaryPort = 0
+        tlsMaterial = null
+        chunkManager.closeAllHandles()
         runCatching { scope?.cancel() }
         scope = null
     }
 
-    private fun openListeningSocket(): ServerSocket {
-        for (port in 8765..8775) {
-            runCatching { return ServerSocket(port) }
+    private fun openListeningSocket(
+        addr: InetAddress,
+        preferredPort: Int,
+        tls: TlsServerMaterial?,
+    ): ServerSocket {
+        val ports = ((preferredPort..(preferredPort + 10)).toList() + 0).distinct()
+        for (port in ports) {
+            val attempt = runCatching {
+                val sock = if (tls != null) {
+                    (tls.sslContext.serverSocketFactory.createServerSocket(port, SOCKET_BACKLOG, addr) as SSLServerSocket).apply {
+                        enabledProtocols = enabledProtocols.filter {
+                            it.equals("TLSv1.3", ignoreCase = true) || it.equals("TLSv1.2", ignoreCase = true)
+                        }.toTypedArray().ifEmpty { enabledProtocols }
+                    }
+                } else {
+                    ServerSocket(port, SOCKET_BACKLOG, addr)
+                }
+                sock.receiveBufferSize = 512 * 1024
+                sock
+            }.getOrNull()
+            if (attempt != null) return attempt
         }
-        return ServerSocket(0)
+        return if (tls != null) {
+            tls.sslContext.serverSocketFactory.createServerSocket(0, SOCKET_BACKLOG, addr)
+        } else {
+            ServerSocket(0, SOCKET_BACKLOG, addr)
+        }
     }
 
-    private fun handleClient(socket: Socket) {
-        socket.soTimeout = 45_000
-        val input = BufferedInputStream(socket.getInputStream())
-        val rawHeaders = readHeaderBlock(input) ?: return
-        val lines = rawHeaders.split("\r\n")
-        if (lines.isEmpty()) return
+    private fun handleClientConnection(socket: Socket) {
+        socket.soTimeout = 60_000
+        runCatching { socket.tcpNoDelay = true }
+        runCatching { socket.receiveBufferSize = 512 * 1024 }
+        runCatching { socket.sendBufferSize = 512 * 1024 }
 
-        val requestParts = lines[0].split(' ')
-        if (requestParts.size < 2) return
-        val method = requestParts[0].uppercase()
-        val fullTarget = requestParts[1]
-        val path = fullTarget.substringBefore('?')
-        val queryString = fullTarget.substringAfter('?', "").takeIf { '?' in fullTarget }
+        val clientKey = socket.inetAddress?.hostAddress ?: "unknown"
+        val input = BufferedInputStream(socket.getInputStream(), TransferStorage.IO_BUFFER_BYTES)
+        val out = socket.getOutputStream()
 
-        val headers = HashMap<String, String>()
-        for (i in 1 until lines.size) {
-            val colon = lines[i].indexOf(':')
-            if (colon > 0) {
-                val key = lines[i].substring(0, colon).trim().lowercase()
-                val value = lines[i].substring(colon + 1).trim()
-                headers[key] = value
+        while (!socket.isClosed) {
+            val rawHeaders = readHeaderBlock(input) ?: return
+            val lines = rawHeaders.split("\r\n")
+            if (lines.isEmpty()) return
+
+            val requestParts = lines[0].split(' ')
+            if (requestParts.size < 2) return
+            val method = requestParts[0].uppercase(Locale.US)
+            val fullTarget = requestParts[1]
+            val httpVersion = requestParts.getOrNull(2).orEmpty()
+            val path = fullTarget.substringBefore('?')
+            val queryString = fullTarget.substringAfter('?', "").takeIf { '?' in fullTarget }
+
+            val headers = HashMap<String, String>()
+            for (i in 1 until lines.size) {
+                val colon = lines[i].indexOf(':')
+                if (colon > 0) {
+                    val key = lines[i].substring(0, colon).trim().lowercase(Locale.US)
+                    val value = lines[i].substring(colon + 1).trim()
+                    headers[key] = value
+                }
+            }
+
+            val connHeader = headers["connection"]?.lowercase(Locale.US).orEmpty()
+            val keepAlive = when {
+                connHeader.contains("close") -> false
+                httpVersion.endsWith("1.1") -> true
+                connHeader.contains("keep-alive") -> true
+                else -> false
+            }
+
+            val keepLoop = dispatchRequest(
+                method = method,
+                path = path,
+                queryString = queryString,
+                headers = headers,
+                input = input,
+                out = out,
+                clientKey = clientKey,
+                keepAlive = keepAlive,
+            )
+            if (!keepLoop || !keepAlive) break
+        }
+    }
+
+    private fun dispatchRequest(
+        method: String,
+        path: String,
+        queryString: String?,
+        headers: Map<String, String>,
+        input: InputStream,
+        out: OutputStream,
+        clientKey: String,
+        keepAlive: Boolean,
+    ): Boolean {
+        val lockoutRemainingMs = rateLimiter.remainingLockoutMs(clientKey)
+        if (requiresAuth() && lockoutRemainingMs > 0L && path != "/") {
+            val cl = headers["content-length"]?.toLongOrNull() ?: 0L
+            if (cl in 1..4096) copyBoundedBytes(input, cl)
+            writeTooManyRequests(out, lockoutRemainingMs, closeConn = true)
+            return false
+        }
+
+        val headerPin = headers["x-squeeze-pin"]
+        val headerKey = headers["x-squeeze-key"]
+        val bearerKey = headers["authorization"]
+            ?.takeIf { it.startsWith("Bearer ", ignoreCase = true) }
+            ?.substring(7)
+            ?.trim()
+        val queryPin = extractQueryParam(queryString, "pin")
+        val queryKey = extractQueryParam(queryString, "key")
+        val cookiePin = extractCookie(headers["cookie"], "squeeze_pin")
+        val cookieKey = extractCookie(headers["cookie"], "squeeze_key")
+        val attemptedCredential = !headerPin.isNullOrBlank() ||
+            !headerKey.isNullOrBlank() ||
+            !bearerKey.isNullOrBlank() ||
+            !queryPin.isNullOrBlank() ||
+            !queryKey.isNullOrBlank() ||
+            !cookiePin.isNullOrBlank() ||
+            !cookieKey.isNullOrBlank() ||
+            (method == "POST" && path == "/auth")
+
+        val authorized = isAuthorizedRequest(
+            pinEnabled = requiresAuth(),
+            expectedPin = sessionPin,
+            queryString = queryString,
+            headerPin = headerPin,
+            cookieHeader = headers["cookie"],
+            expectedKey = pairingKey,
+            headerKey = headerKey ?: bearerKey,
+        )
+
+        if (requiresAuth() && attemptedCredential && !(method == "POST" && path == "/auth")) {
+            if (authorized) {
+                rateLimiter.recordSuccess(clientKey)
+            } else {
+                val locked = rateLimiter.recordFailure(clientKey)
+                val cl = headers["content-length"]?.toLongOrNull() ?: 0L
+                if (cl in 1..4096) copyBoundedBytes(input, cl)
+                if (locked > 0L) {
+                    writeTooManyRequests(out, locked, closeConn = true)
+                    return false
+                }
             }
         }
 
-        val authorized = isAuthorizedRequest(
-            pinEnabled = pinEnabled,
-            expectedPin = sessionPin,
-            queryString = queryString,
-            headerPin = headers["x-squeeze-pin"],
-            cookieHeader = headers["cookie"],
-        )
+        val connClose = !keepAlive
 
-        val out = socket.getOutputStream()
         when {
             method == "GET" && path == "/" -> {
-                val queryPin = extractQueryParam(queryString, "pin")
-                val setCookie = if (pinEnabled && queryPin == sessionPin) {
-                    "squeeze_pin=$sessionPin; Path=/; SameSite=Strict"
-                } else {
-                    null
+                lastActivityMs = System.currentTimeMillis()
+                val cookieHeaders = mutableListOf<String>()
+                if (requiresAuth()) {
+                    if (constantTimeEquals(queryKey, pairingKey)) {
+                        cookieHeaders.add("Set-Cookie: ${buildKeyCookieHeader(pairingKey, useTls)}")
+                    } else if (constantTimeEquals(queryPin, sessionPin)) {
+                        cookieHeaders.add("Set-Cookie: ${buildSessionCookieHeader(sessionPin, useTls)}")
+                    }
                 }
                 val html = buildWebUiHtml().toByteArray(StandardCharsets.UTF_8)
                 writeResponseHeaders(
@@ -151,149 +472,662 @@ class LanDropServer(
                     reason = "OK",
                     contentType = "text/html; charset=utf-8",
                     contentLength = html.size.toLong(),
-                    extraHeaders = if (setCookie != null) listOf("Set-Cookie: $setCookie") else emptyList(),
+                    extraHeaders = cookieHeaders,
+                    closeConn = connClose,
                 )
                 out.write(html)
                 out.flush()
+                return keepAlive
             }
 
             method == "POST" && path == "/auth" -> {
                 val len = headers["content-length"]?.toLongOrNull() ?: 0L
-                if (len in 1..256) {
-                    copyBoundedBytes(input, len)
+                val bodyStr = if (len in 1..512) String(readExactByteArray(input, len.toInt()), StandardCharsets.UTF_8) else ""
+                if (requiresAuth() && rateLimiter.remainingLockoutMs(clientKey) > 0L) {
+                    writeTooManyRequests(out, rateLimiter.remainingLockoutMs(clientKey), closeConn = true)
+                    return false
                 }
-                val candidate = headers["x-squeeze-pin"] ?: extractQueryParam(queryString, "pin").orEmpty()
-                if (!pinEnabled || candidate == sessionPin) {
-                    val ok = "{\"ok\":true}".toByteArray(StandardCharsets.UTF_8)
-                    val cookie = if (pinEnabled) listOf("Set-Cookie: squeeze_pin=$sessionPin; Path=/; SameSite=Strict") else emptyList()
-                    writeResponseHeaders(out, 200, "OK", "application/json", ok.size.toLong(), cookie)
+                val bodyJson = runCatching { if (bodyStr.startsWith("{")) JSONObject(bodyStr) else null }.getOrNull()
+                val candidatePin = headerPin ?: queryPin ?: bodyJson?.optString("pin", "").orEmpty()
+                val candidateKey = headerKey ?: bearerKey ?: queryKey ?: bodyJson?.optString("key", "").orEmpty()
+                val validPin = constantTimeEquals(candidatePin, sessionPin)
+                val validKey = constantTimeEquals(candidateKey, pairingKey)
+                if (!requiresAuth() || validPin || validKey) {
+                    rateLimiter.recordSuccess(clientKey)
+                    lastActivityMs = System.currentTimeMillis()
+                    val cookies = mutableListOf<String>()
+                    if (validKey) {
+                        cookies.add("Set-Cookie: ${buildKeyCookieHeader(pairingKey, useTls)}")
+                    } else if (requiresAuth()) {
+                        cookies.add("Set-Cookie: ${buildSessionCookieHeader(sessionPin, useTls)}")
+                    }
+                    val ok = JSONObject().put("ok", true).toString().toByteArray(StandardCharsets.UTF_8)
+                    writeResponseHeaders(out, 200, "OK", "application/json; charset=utf-8", ok.size.toLong(), cookies, connClose)
                     out.write(ok)
                     out.flush()
+                    return keepAlive
                 } else {
-                    writeTextError(out, 401, "Invalid PIN")
+                    val lockedMs = rateLimiter.recordFailure(clientKey)
+                    if (lockedMs > 0L) {
+                        writeTooManyRequests(out, lockedMs, closeConn = true)
+                        return false
+                    }
+                    writeTextError(out, 401, "Invalid session PIN or pairing key", closeConn = connClose)
+                    return keepAlive
                 }
+            }
+
+            method == "GET" && path == "/api/v1/info" -> {
+                if (!authorized) {
+                    writeTextError(out, 401, "Authorization required", closeConn = connClose)
+                    return keepAlive
+                }
+                lastActivityMs = System.currentTimeMillis()
+                val info = JSONObject()
+                    .put("protocolVersion", 2)
+                    .put("tls", useTls)
+                    .put("fingerprintSha256", certFingerprintSha256)
+                    .put("destination", transferDestination.name)
+                    .put("destinationLabel", transferDestination.label)
+                    .put("defaultChunkSize", ChunkedTransferManager.DEFAULT_CHUNK_SIZE)
+                    .put("maxParallel", 4)
+                    .put("deviceName", safeDeviceHostLabel())
+                    .put(
+                        "endpoints",
+                        JSONArray().apply {
+                            detectedEndpoints.forEach { ep ->
+                                put(
+                                    JSONObject()
+                                        .put("ip", ep.ip)
+                                        .put("iface", ep.interfaceName)
+                                        .put("kind", ep.kind.label),
+                                )
+                            }
+                        },
+                    )
+                    .toString()
+                    .toByteArray(StandardCharsets.UTF_8)
+                writeResponseHeaders(out, 200, "OK", "application/json; charset=utf-8", info.size.toLong(), closeConn = connClose)
+                out.write(info)
+                out.flush()
+                return keepAlive
             }
 
             method == "GET" && path == "/status" -> {
                 if (!authorized) {
-                    val lockedJson = "{\"locked\":true,\"requiresPin\":true}".toByteArray(StandardCharsets.UTF_8)
-                    writeResponseHeaders(out, 401, "Unauthorized", "application/json; charset=utf-8", lockedJson.size.toLong())
+                    val lockedJson = JSONObject()
+                        .put("locked", true)
+                        .put("requiresPin", true)
+                        .toString()
+                        .toByteArray(StandardCharsets.UTF_8)
+                    writeResponseHeaders(out, 401, "Unauthorized", "application/json; charset=utf-8", lockedJson.size.toLong(), closeConn = connClose)
                     out.write(lockedJson)
                     out.flush()
-                    return
+                    return keepAlive
                 }
                 val snap = snapshotProvider()
-                val json = buildStatusJson(snap, pinEnabled).toByteArray(StandardCharsets.UTF_8)
-                writeResponseHeaders(out, 200, "OK", "application/json; charset=utf-8", json.size.toLong())
+                val json = buildStatusJson(snap, requiresAuth()).toByteArray(StandardCharsets.UTF_8)
+                writeResponseHeaders(out, 200, "OK", "application/json; charset=utf-8", json.size.toLong(), closeConn = connClose)
                 out.write(json)
                 out.flush()
+                return keepAlive
             }
 
             method == "GET" && path == "/outputs" -> {
                 if (!authorized) {
-                    writeTextError(out, 401, "PIN required")
-                    return
+                    writeTextError(out, 401, "Authorization required", closeConn = connClose)
+                    return keepAlive
                 }
+                lastActivityMs = System.currentTimeMillis()
                 val items = snapshotProvider().outputs
-                val json = buildOutputsJsonArray(items).toByteArray(StandardCharsets.UTF_8)
-                writeResponseHeaders(out, 200, "OK", "application/json; charset=utf-8", json.size.toLong())
+                val json = buildOutputsJsonArray(items).toString().toByteArray(StandardCharsets.UTF_8)
+                writeResponseHeaders(out, 200, "OK", "application/json; charset=utf-8", json.size.toLong(), closeConn = connClose)
                 out.write(json)
                 out.flush()
+                return keepAlive
             }
 
             method == "POST" && path == "/squeeze" -> {
+                val len = headers["content-length"]?.toLongOrNull() ?: 0L
+                if (len in 1..1024) copyBoundedBytes(input, len)
                 if (!authorized) {
-                    writeTextError(out, 401, "PIN required")
-                    return
+                    writeTextError(out, 401, "Authorization required", closeConn = connClose)
+                    return keepAlive
                 }
+                lastActivityMs = System.currentTimeMillis()
                 val started = onTriggerSqueeze()
                 if (started) {
-                    val ok = "{\"started\":true}".toByteArray(StandardCharsets.UTF_8)
-                    writeResponseHeaders(out, 202, "Accepted", "application/json", ok.size.toLong())
+                    val ok = JSONObject().put("started", true).toString().toByteArray(StandardCharsets.UTF_8)
+                    writeResponseHeaders(out, 202, "Accepted", "application/json; charset=utf-8", ok.size.toLong(), closeConn = connClose)
                     out.write(ok)
                     out.flush()
                 } else {
-                    writeTextError(out, 409, "Queue empty, busy, or locked PDF needs unlock on phone")
+                    writeTextError(out, 409, "Queue empty, busy, or locked PDF needs unlock on phone", closeConn = connClose)
                 }
+                return keepAlive
             }
 
-            method == "GET" && path == "/download-all.zip" -> {
-                if (!authorized) {
-                    writeTextError(out, 401, "PIN required")
-                    return
+            method == "POST" && path == "/api/v1/sessions" -> {
+                val len = headers["content-length"]?.toLongOrNull() ?: -1L
+                if (len <= 0L || len > 16_384L) {
+                    if (len > 0L) return false
+                    writeTextError(out, 400, "Session request JSON body required", closeConn = connClose)
+                    return keepAlive
                 }
+                val body = readExactByteArray(input, len.toInt())
+                if (!authorized) {
+                    writeTextError(out, 401, "Authorization required", closeConn = connClose)
+                    return keepAlive
+                }
+                lastActivityMs = System.currentTimeMillis()
+                val req = runCatching { JSONObject(String(body, StandardCharsets.UTF_8)) }.getOrNull()
+                if (req == null) {
+                    writeTextError(out, 400, "Invalid JSON", closeConn = connClose)
+                    return keepAlive
+                }
+                val rawName = req.optString("fileName", "").ifBlank {
+                    writeTextError(out, 400, "fileName is required", closeConn = connClose)
+                    return keepAlive
+                }
+                val totalSize = req.optLong("totalSize", -1L)
+                val reqChunkSize = if (req.has("chunkSize") && !req.isNull("chunkSize")) req.optInt("chunkSize") else null
+                val rawRel = req.optString("relativePath", "")
+                val rawMime = req.optString("mimeType", "")
+                val expectedSha = req.optString("sha256", "")
+
+                val (code, payload) = chunkManager.initOrResumeSession(
+                    rawFileName = rawName,
+                    rawRelativePath = rawRel,
+                    rawMimeType = rawMime,
+                    totalSize = totalSize,
+                    requestedChunkSize = reqChunkSize,
+                    expectedSha256 = expectedSha,
+                    destination = transferDestination,
+                    customTreeUri = customFolderUri,
+                )
+                if (payload is String) {
+                    writeTextError(out, code, payload, closeConn = connClose)
+                    return keepAlive
+                }
+                val res = payload as ChunkSessionInitResult
+                val jsonBytes = JSONObject()
+                    .put("sessionId", res.sessionId)
+                    .put("chunkSize", res.chunkSize)
+                    .put("totalChunks", res.totalChunks)
+                    .put("resumed", res.resumed)
+                    .put("fileName", res.fileName)
+                    .put("relativePath", res.relativePath)
+                    .put("destination", res.destination.name)
+                    .put("completedChunks", JSONArray(res.completedChunks))
+                    .toString()
+                    .toByteArray(StandardCharsets.UTF_8)
+                val reason = if (code == 201) "Created" else "OK"
+                writeResponseHeaders(out, code, reason, "application/json; charset=utf-8", jsonBytes.size.toLong(), closeConn = connClose)
+                out.write(jsonBytes)
+                out.flush()
+                return keepAlive
+            }
+
+            method == "PUT" && path.startsWith("/api/v1/sessions/") && path.contains("/chunks/") -> {
+                val contentLength = headers["content-length"]?.toLongOrNull() ?: -1L
+                val remainder = path.removePrefix("/api/v1/sessions/")
+                val parts = remainder.split('/')
+                if (parts.size != 3 || parts[1] != "chunks") {
+                    if (contentLength > 0L) return false
+                    writeTextError(out, 404, "Invalid chunk endpoint", closeConn = connClose)
+                    return keepAlive
+                }
+                val sessionId = parts[0]
+                val chunkIndex = parts[2].toIntOrNull()
+                if (!authorized) {
+                    writeTextError(out, 401, "Authorization required", closeConn = true)
+                    return false
+                }
+                if (chunkIndex == null || contentLength < 0L) {
+                    writeTextError(out, 400, "Invalid chunk index or Content-Length", closeConn = true)
+                    return false
+                }
+                lastActivityMs = System.currentTimeMillis()
+                val writeRes = chunkManager.writeChunk(
+                    sessionId = sessionId,
+                    chunkIndex = chunkIndex,
+                    declaredLength = contentLength,
+                    expectedChunkSha256 = headers["x-chunk-sha256"],
+                    input = input,
+                )
+                if (!writeRes.ok) {
+                    val mustClose = writeRes.statusCode == 400 || writeRes.statusCode == 500
+                    writeTextError(out, writeRes.statusCode, writeRes.message, closeConn = mustClose || connClose)
+                    return keepAlive && !mustClose
+                }
+                lastActivityMs = System.currentTimeMillis()
+                val jsonBytes = JSONObject()
+                    .put("ok", true)
+                    .put("chunkIndex", chunkIndex)
+                    .put("completedCount", writeRes.completedCount)
+                    .put("totalChunks", writeRes.totalChunks)
+                    .toString()
+                    .toByteArray(StandardCharsets.UTF_8)
+                writeResponseHeaders(out, 200, "OK", "application/json; charset=utf-8", jsonBytes.size.toLong(), closeConn = connClose)
+                out.write(jsonBytes)
+                out.flush()
+                return keepAlive
+            }
+
+            method == "POST" && path.startsWith("/api/v1/sessions/") && path.endsWith("/commit") -> {
+                val len = headers["content-length"]?.toLongOrNull() ?: 0L
+                if (len in 1..4096) copyBoundedBytes(input, len)
+                if (!authorized) {
+                    writeTextError(out, 401, "Authorization required", closeConn = connClose)
+                    return keepAlive
+                }
+                val sessionId = path.removePrefix("/api/v1/sessions/").removeSuffix("/commit").trim('/')
+                lastActivityMs = System.currentTimeMillis()
+                val commitRes = chunkManager.commitSession(sessionId, onFileReceived)
+                if (!commitRes.ok) {
+                    val errJson = JSONObject()
+                        .put("ok", false)
+                        .put("error", commitRes.message)
+                        .put("missingChunks", JSONArray(commitRes.missingChunks))
+                        .toString()
+                        .toByteArray(StandardCharsets.UTF_8)
+                    val reason = when (commitRes.statusCode) {
+                        404 -> "Not Found"
+                        409 -> "Conflict"
+                        415 -> "Unsupported Media Type"
+                        422 -> "Unprocessable Entity"
+                        else -> "Error"
+                    }
+                    writeResponseHeaders(out, commitRes.statusCode, reason, "application/json; charset=utf-8", errJson.size.toLong(), closeConn = connClose)
+                    out.write(errJson)
+                    out.flush()
+                    return keepAlive
+                }
+                commitRes.receivedEntry?.let { entry ->
+                    recentReceived[entry.id] = entry
+                    onTransferCompleted?.invoke(entry)
+                }
+                lastActivityMs = System.currentTimeMillis()
+                val okBytes = JSONObject()
+                    .put("ok", true)
+                    .put("name", commitRes.receivedEntry?.name.orEmpty())
+                    .put("relativePath", commitRes.receivedEntry?.relativePath.orEmpty())
+                    .put("sizeBytes", commitRes.receivedEntry?.sizeBytes ?: 0L)
+                    .put("sha256", commitRes.sha256Hex)
+                    .put("destination", commitRes.receivedEntry?.destinationLabel.orEmpty())
+                    .toString()
+                    .toByteArray(StandardCharsets.UTF_8)
+                writeResponseHeaders(out, 200, "OK", "application/json; charset=utf-8", okBytes.size.toLong(), closeConn = connClose)
+                out.write(okBytes)
+                out.flush()
+                return keepAlive
+            }
+
+            method == "DELETE" && path.startsWith("/api/v1/sessions/") -> {
+                if (!authorized) {
+                    writeTextError(out, 401, "Authorization required", closeConn = connClose)
+                    return keepAlive
+                }
+                val sessionId = path.removePrefix("/api/v1/sessions/").trim('/')
+                chunkManager.abandonSession(sessionId)
+                val ok = JSONObject().put("deleted", true).toString().toByteArray(StandardCharsets.UTF_8)
+                writeResponseHeaders(out, 200, "OK", "application/json; charset=utf-8", ok.size.toLong(), closeConn = connClose)
+                out.write(ok)
+                out.flush()
+                return keepAlive
+            }
+
+            method == "GET" && path == "/api/v1/files" -> {
+                if (!authorized) {
+                    writeTextError(out, 401, "Authorization required", closeConn = connClose)
+                    return keepAlive
+                }
+                lastActivityMs = System.currentTimeMillis()
+                val files = collectPullableFiles()
+                val arr = JSONArray()
+                files.forEach { entry ->
+                    arr.put(
+                        JSONObject()
+                            .put("id", entry.id)
+                            .put("name", entry.name)
+                            .put("relativePath", entry.relativePath)
+                            .put("sizeBytes", entry.sizeBytes)
+                            .put("mimeType", entry.mimeType)
+                            .put("source", entry.source)
+                            .put("sha256", entry.sha256.orEmpty()),
+                    )
+                }
+                val bytes = JSONObject().put("files", arr).toString().toByteArray(StandardCharsets.UTF_8)
+                writeResponseHeaders(out, 200, "OK", "application/json; charset=utf-8", bytes.size.toLong(), closeConn = connClose)
+                out.write(bytes)
+                out.flush()
+                return keepAlive
+            }
+
+            method == "GET" && path.startsWith("/api/v1/files/") -> {
+                if (!authorized) {
+                    writeTextError(out, 401, "Authorization required", closeConn = connClose)
+                    return keepAlive
+                }
+                lastActivityMs = System.currentTimeMillis()
+                val fileId = runCatching {
+                    URLDecoder.decode(path.removePrefix("/api/v1/files/"), StandardCharsets.UTF_8.name())
+                }.getOrDefault(path.removePrefix("/api/v1/files/"))
+                val target = collectPullableFiles().firstOrNull { it.id == fileId }
+                if (target == null) {
+                    writeTextError(out, 404, "File not found", closeConn = connClose)
+                    return keepAlive
+                }
+                writePullableFileResponse(
+                    out = out,
+                    entry = target,
+                    rangeHeader = headers["range"],
+                    closeConn = connClose,
+                )
+                lastActivityMs = System.currentTimeMillis()
+                return keepAlive
+            }
+
+            method == "GET" && (path == "/download-all.zip" || path == "/api/v1/files.zip") -> {
+                if (!authorized) {
+                    writeTextError(out, 401, "Authorization required", closeConn = connClose)
+                    return keepAlive
+                }
+                lastActivityMs = System.currentTimeMillis()
                 val items = snapshotProvider().outputs
                 if (items.isEmpty()) {
-                    writeTextError(out, 404, "No squeezed outputs ready")
-                    return
+                    writeTextError(out, 404, "No squeezed outputs ready", closeConn = connClose)
+                    return keepAlive
                 }
                 val zipFile = File(context.cacheDir, "tmp/lan_${UUID.randomUUID()}.zip").apply {
                     parentFile?.mkdirs()
                 }
                 try {
                     ZipExporter.bundleOutputs(items, zipFile)
-                    writeFileResponse(out, zipFile, "squeezed_bundle.zip", "application/zip")
+                    writeFileResponse(out, zipFile, "squeezed_bundle.zip", "application/zip", closeConn = connClose)
                 } finally {
                     runCatching { zipFile.delete() }
                 }
+                return keepAlive
             }
 
             method == "GET" && path.startsWith("/download/") -> {
                 if (!authorized) {
-                    writeTextError(out, 401, "PIN required")
-                    return
+                    writeTextError(out, 401, "Authorization required", closeConn = connClose)
+                    return keepAlive
                 }
+                lastActivityMs = System.currentTimeMillis()
                 val idx = path.removePrefix("/download/").toIntOrNull()
                 val items = snapshotProvider().outputs
                 val target = idx?.let { items.getOrNull(it) }
                 if (target == null || !target.outputFile.exists()) {
-                    writeTextError(out, 404, "Output not found")
-                    return
+                    writeTextError(out, 404, "Output not found", closeConn = connClose)
+                    return keepAlive
                 }
-                writeFileResponse(out, target.outputFile, target.displayName, target.mimeType)
+                writeFileResponse(out, target.outputFile, target.displayName, target.mimeType, closeConn = connClose)
+                return keepAlive
             }
 
             method == "POST" && path == "/upload" -> {
                 val contentLength = headers["content-length"]?.toLongOrNull() ?: -1L
                 if (!authorized) {
-                    writeTextError(out, 401, "PIN required")
-                    return
+                    writeTextError(out, 401, "Authorization required", closeConn = true)
+                    return false
                 }
-                if (contentLength <= 0L || contentLength > 150L * 1024L * 1024L) {
-                    writeTextError(out, 400, "Invalid or empty file upload")
-                    return
+                lastActivityMs = System.currentTimeMillis()
+                if (contentLength <= 0L) {
+                    writeTextError(out, 400, "Invalid or empty file upload", closeConn = true)
+                    return false
+                }
+                if (!TransferStorage.hasSufficientStorage(context, transferDestination, contentLength)) {
+                    writeTextError(out, 507, "Not enough free storage space", closeConn = true)
+                    return false
                 }
                 val encodedName = headers["x-file-name"] ?: "lan_upload_${System.currentTimeMillis()}"
                 val decodedName = runCatching {
                     URLDecoder.decode(encodedName, StandardCharsets.UTF_8.name())
                 }.getOrDefault(encodedName)
                 val cleanName = sanitizeUploadName(decodedName)
+                val encodedRel = headers["x-relative-path"].orEmpty()
+                val decodedRel = runCatching {
+                    URLDecoder.decode(encodedRel, StandardCharsets.UTF_8.name())
+                }.getOrDefault(encodedRel)
                 val mime = headers["content-type"].orEmpty()
+                val expectedSha = headers["x-sha256"]
 
-                val tmpDir = File(context.cacheDir, "tmp").apply { mkdirs() }
-                val tempFile = File(tmpDir, "lan_${UUID.randomUUID()}_$cleanName")
-                try {
-                    val complete = copyExactBytes(input, tempFile, contentLength)
-                    if (!complete || tempFile.length() != contentLength) {
-                        writeTextError(out, 400, "Incomplete upload stream")
-                        return
+                val outcome = TransferStorage.streamUploadDirectly(
+                    context = context,
+                    destination = transferDestination,
+                    customTreeUri = customFolderUri,
+                    displayName = cleanName,
+                    relativePath = decodedRel,
+                    mimeTypeHint = mime,
+                    expectedBytes = contentLength,
+                    input = input,
+                    expectedSha256 = expectedSha,
+                    onQueueFileReady = onFileReceived,
+                )
+                if (!outcome.success) {
+                    val code = when {
+                        outcome.errorMessage?.contains("SHA-256") == true -> 422
+                        outcome.errorMessage?.contains("Unsupported") == true -> 415
+                        else -> 400
                     }
-                    val accepted = onFileReceived(tempFile, cleanName, mime)
-                    if (!accepted) {
-                        writeTextError(out, 415, "Unsupported file format ($cleanName)")
-                        return
-                    }
-                    val okJson = "{\"status\":\"ok\"}".toByteArray(StandardCharsets.UTF_8)
-                    writeResponseHeaders(out, 200, "OK", "application/json", okJson.size.toLong())
-                    out.write(okJson)
-                    out.flush()
-                } finally {
-                    runCatching { tempFile.delete() }
+                    writeTextError(out, code, outcome.errorMessage ?: "Upload failed", closeConn = true)
+                    return false
                 }
+                outcome.receivedEntry?.let { entry ->
+                    recentReceived[entry.id] = entry
+                    onTransferCompleted?.invoke(entry)
+                }
+                lastActivityMs = System.currentTimeMillis()
+                val okJson = JSONObject()
+                    .put("status", "ok")
+                    .put("sha256", outcome.sha256Hex)
+                    .put("bytes", outcome.bytesWritten)
+                    .put("destination", outcome.receivedEntry?.destinationLabel.orEmpty())
+                    .toString()
+                    .toByteArray(StandardCharsets.UTF_8)
+                writeResponseHeaders(out, 200, "OK", "application/json; charset=utf-8", okJson.size.toLong(), closeConn = connClose)
+                out.write(okJson)
+                out.flush()
+                return keepAlive
             }
 
-            else -> writeTextError(out, 404, "Not found")
+            else -> {
+                writeTextError(out, 404, "Not found", closeConn = connClose)
+                return keepAlive
+            }
         }
+    }
+
+    private fun requiresAuth(): Boolean = useTls || pinEnabled
+
+    private fun collectPullableFiles(): List<PullableFileEntry> {
+        val customList = pullableFilesProvider?.invoke().orEmpty()
+        if (customList.isNotEmpty()) return customList
+
+        val list = mutableListOf<PullableFileEntry>()
+        val outputs = snapshotProvider().outputs
+        outputs.forEachIndexed { idx, item ->
+            if (item.outputFile.exists()) {
+                val f = item.outputFile
+                list.add(
+                    PullableFileEntry(
+                        id = "out_$idx",
+                        name = item.displayName,
+                        relativePath = "",
+                        sizeBytes = f.length(),
+                        mimeType = item.mimeType,
+                        source = "output",
+                        sha256 = null,
+                        openStream = { FileInputStream(f) },
+                    ),
+                )
+            }
+        }
+        snapshotProvider().receivedTransfers.forEach { rec ->
+            val streamFn: () -> InputStream? = when {
+                rec.localFile?.exists() == true -> {
+                    val lf = rec.localFile
+                    ({ FileInputStream(lf) })
+                }
+                !rec.destinationUri.isNullOrBlank() -> {
+                    val uri = Uri.parse(rec.destinationUri)
+                    ({ runCatching { context.contentResolver.openInputStream(uri) }.getOrNull() })
+                }
+                else -> ({ null })
+            }
+            if (rec.localFile?.exists() == true || !rec.destinationUri.isNullOrBlank()) {
+                list.add(
+                    PullableFileEntry(
+                        id = rec.id,
+                        name = rec.name,
+                        relativePath = rec.relativePath,
+                        sizeBytes = rec.sizeBytes,
+                        mimeType = rec.mimeType,
+                        source = "received",
+                        sha256 = rec.sha256,
+                        openStream = streamFn,
+                    ),
+                )
+            }
+        }
+        return list
+    }
+
+    private fun writePullableFileResponse(
+        out: OutputStream,
+        entry: PullableFileEntry,
+        rangeHeader: String?,
+        closeConn: Boolean,
+    ) {
+        val total = entry.sizeBytes
+        val safeName = sanitizeUploadName(entry.name)
+        val parsedRange = parseByteRange(rangeHeader, total)
+        if (rangeHeader != null && parsedRange == null) {
+            writeResponseHeaders(
+                out = out,
+                code = 416,
+                reason = "Range Not Satisfiable",
+                contentType = "text/plain; charset=utf-8",
+                contentLength = 0L,
+                extraHeaders = listOf("Content-Range: bytes */$total"),
+                closeConn = closeConn,
+            )
+            out.flush()
+            return
+        }
+
+        val start = parsedRange?.first ?: 0L
+        val end = parsedRange?.second ?: (total - 1L).coerceAtLeast(0L)
+        val contentLen = if (total == 0L) 0L else (end - start + 1L)
+        val isPartial = parsedRange != null && total > 0L
+
+        val ins = entry.openStream()
+        if (ins == null) {
+            writeTextError(out, 404, "File stream unavailable", closeConn = closeConn)
+            return
+        }
+
+        try {
+            if (start > 0L) {
+                skipExactBytes(ins, start)
+            }
+            val extra = mutableListOf(
+                "Accept-Ranges: bytes",
+                "Content-Disposition: attachment; filename=\"$safeName\"",
+            )
+            if (!entry.sha256.isNullOrBlank()) {
+                extra.add("X-File-Sha256: ${entry.sha256}")
+            }
+            if (isPartial) {
+                extra.add("Content-Range: bytes $start-$end/$total")
+            }
+            writeResponseHeaders(
+                out = out,
+                code = if (isPartial) 206 else 200,
+                reason = if (isPartial) "Partial Content" else "OK",
+                contentType = entry.mimeType,
+                contentLength = contentLen,
+                extraHeaders = extra,
+                closeConn = closeConn,
+            )
+            val buf = ByteArray(TransferStorage.IO_BUFFER_BYTES)
+            var rem = contentLen
+            while (rem > 0L) {
+                val n = ins.read(buf, 0, minOf(buf.size.toLong(), rem).toInt())
+                if (n <= 0) break
+                out.write(buf, 0, n)
+                rem -= n
+            }
+            out.flush()
+        } finally {
+            runCatching { ins.close() }
+        }
+    }
+
+    private fun parseByteRange(header: String?, totalLength: Long): Pair<Long, Long>? {
+        if (header.isNullOrBlank() || !header.startsWith("bytes=", ignoreCase = true) || totalLength <= 0L) {
+            return null
+        }
+        val spec = header.substring(6).trim().substringBefore(',')
+        val dash = spec.indexOf('-')
+        if (dash < 0) return null
+        val startStr = spec.substring(0, dash).trim()
+        val endStr = spec.substring(dash + 1).trim()
+        val start: Long
+        val end: Long
+        if (startStr.isEmpty()) {
+            val suffix = endStr.toLongOrNull() ?: return null
+            if (suffix <= 0L) return null
+            start = (totalLength - suffix).coerceAtLeast(0L)
+            end = totalLength - 1L
+        } else {
+            start = startStr.toLongOrNull() ?: return null
+            if (start >= totalLength || start < 0L) return null
+            end = if (endStr.isEmpty()) totalLength - 1L else (endStr.toLongOrNull()?.coerceAtMost(totalLength - 1L) ?: return null)
+            if (end < start) return null
+        }
+        return start to end
+    }
+
+    private fun skipExactBytes(ins: InputStream, bytesToSkip: Long) {
+        if (ins is FileInputStream) {
+            runCatching {
+                ins.channel.position(bytesToSkip)
+                return
+            }
+        }
+        var remaining = bytesToSkip
+        val skipBuf = ByteArray(minOf(65_536L, remaining).toInt().coerceAtLeast(1))
+        while (remaining > 0L) {
+            val skipped = ins.skip(remaining)
+            if (skipped > 0L) {
+                remaining -= skipped
+            } else {
+                val read = ins.read(skipBuf, 0, minOf(skipBuf.size.toLong(), remaining).toInt())
+                if (read <= 0) break
+                remaining -= read
+            }
+        }
+    }
+
+    private fun writeTooManyRequests(out: OutputStream, remainingMs: Long, closeConn: Boolean) {
+        val secs = ((remainingMs + 999L) / 1000L).coerceAtLeast(1L)
+        val body = "Too many invalid attempts. Retry after ${secs}s."
+        val bytes = body.toByteArray(StandardCharsets.UTF_8)
+        writeResponseHeaders(
+            out = out,
+            code = 429,
+            reason = "Too Many Requests",
+            contentType = "text/plain; charset=utf-8",
+            contentLength = bytes.size.toLong(),
+            extraHeaders = listOf("Retry-After: $secs"),
+            closeConn = closeConn,
+        )
+        out.write(bytes)
+        out.flush()
     }
 
     private fun readHeaderBlock(input: InputStream): String? {
@@ -318,8 +1152,19 @@ class LanDropServer(
         return null
     }
 
+    private fun readExactByteArray(input: InputStream, length: Int): ByteArray {
+        val out = ByteArray(length)
+        var off = 0
+        while (off < length) {
+            val n = input.read(out, off, length - off)
+            if (n <= 0) break
+            off += n
+        }
+        return if (off == length) out else out.copyOf(off)
+    }
+
     private fun copyBoundedBytes(input: InputStream, length: Long) {
-        val buf = ByteArray(256)
+        val buf = ByteArray(512)
         var rem = length
         while (rem > 0) {
             val n = input.read(buf, 0, minOf(buf.size.toLong(), rem).toInt())
@@ -328,47 +1173,45 @@ class LanDropServer(
         }
     }
 
-    private fun copyExactBytes(input: InputStream, dest: File, length: Long): Boolean {
-        val buffer = ByteArray(16_384)
-        var remaining = length
-        FileOutputStream(dest).use { fos ->
-            while (remaining > 0L) {
-                val toRead = minOf(buffer.size.toLong(), remaining).toInt()
-                val read = input.read(buffer, 0, toRead)
-                if (read <= 0) return false
-                fos.write(buffer, 0, read)
-                remaining -= read
-            }
-        }
-        return remaining == 0L
-    }
-
     private fun writeFileResponse(
-        out: java.io.OutputStream,
+        out: OutputStream,
         file: File,
         downloadName: String,
         mimeType: String,
+        closeConn: Boolean,
     ) {
         val safeName = sanitizeUploadName(downloadName)
-        val header = buildString {
-            append("HTTP/1.1 200 OK\r\n")
-            append("Content-Type: $mimeType\r\n")
-            append("Content-Length: ${file.length()}\r\n")
-            append("Content-Disposition: attachment; filename=\"$safeName\"\r\n")
-            append("Connection: close\r\n\r\n")
-        }.toByteArray(StandardCharsets.US_ASCII)
-        out.write(header)
-        file.inputStream().use { it.copyTo(out) }
+        writeResponseHeaders(
+            out = out,
+            code = 200,
+            reason = "OK",
+            contentType = mimeType,
+            contentLength = file.length(),
+            extraHeaders = listOf(
+                "Accept-Ranges: bytes",
+                "Content-Disposition: attachment; filename=\"$safeName\"",
+            ),
+            closeConn = closeConn,
+        )
+        file.inputStream().use { ins ->
+            val buf = ByteArray(TransferStorage.IO_BUFFER_BYTES)
+            while (true) {
+                val n = ins.read(buf)
+                if (n <= 0) break
+                out.write(buf, 0, n)
+            }
+        }
         out.flush()
     }
 
     private fun writeResponseHeaders(
-        out: java.io.OutputStream,
+        out: OutputStream,
         code: Int,
         reason: String,
         contentType: String,
         contentLength: Long,
         extraHeaders: List<String> = emptyList(),
+        closeConn: Boolean = false,
     ) {
         val headers = buildString {
             append("HTTP/1.1 $code $reason\r\n")
@@ -376,81 +1219,139 @@ class LanDropServer(
             append("Content-Length: $contentLength\r\n")
             append("Cache-Control: no-store\r\n")
             extraHeaders.forEach { append(it).append("\r\n") }
-            append("Connection: close\r\n\r\n")
+            append(if (closeConn) "Connection: close\r\n\r\n" else "Connection: keep-alive\r\n\r\n")
         }.toByteArray(StandardCharsets.US_ASCII)
         out.write(headers)
     }
 
-    private fun writeTextError(out: java.io.OutputStream, code: Int, message: String) {
+    private fun writeTextError(
+        out: OutputStream,
+        code: Int,
+        message: String,
+        closeConn: Boolean = false,
+    ) {
+        val reason = when (code) {
+            400 -> "Bad Request"
+            401 -> "Unauthorized"
+            404 -> "Not Found"
+            409 -> "Conflict"
+            415 -> "Unsupported Media Type"
+            416 -> "Range Not Satisfiable"
+            422 -> "Unprocessable Entity"
+            429 -> "Too Many Requests"
+            503 -> "Service Unavailable"
+            507 -> "Insufficient Storage"
+            else -> "Error"
+        }
         val bytes = message.toByteArray(StandardCharsets.UTF_8)
-        writeResponseHeaders(out, code, message, "text/plain; charset=utf-8", bytes.size.toLong())
+        writeResponseHeaders(out, code, reason, "text/plain; charset=utf-8", bytes.size.toLong(), closeConn = closeConn)
         out.write(bytes)
         out.flush()
     }
 
-    private fun buildStatusJson(snap: LanDropSnapshot, requiresPin: Boolean): String = buildString {
-        append('{')
-        append("\"locked\":false,")
-        append("\"requiresPin\":$requiresPin,")
-        append("\"canSqueeze\":${snap.canTriggerSqueeze},")
-        append("\"processing\":{")
-        append("\"active\":${snap.isProcessing},")
-        append("\"fraction\":${snap.progressFraction},")
-        append("\"text\":\"${escapeJson(snap.progressText)}\"")
-        append("},")
-        append("\"queue\":[")
-        snap.queue.forEachIndexed { idx, q ->
-            if (idx > 0) append(',')
-            append("{\"name\":\"${escapeJson(q.name)}\",\"size\":\"${escapeJson(q.sizeLabel)}\",\"kind\":\"${escapeJson(q.kind)}\"}")
+    private fun buildStatusJson(snap: LanDropSnapshot, requiresPin: Boolean): String {
+        val root = JSONObject()
+        root.put("locked", false)
+        root.put("requiresPin", requiresPin)
+        root.put("tls", useTls)
+        root.put("destination", transferDestination.name)
+        root.put("destinationLabel", transferDestination.label)
+        root.put("canSqueeze", snap.canTriggerSqueeze)
+
+        val processing = JSONObject()
+            .put("active", snap.isProcessing)
+            .put("fraction", snap.progressFraction.toDouble())
+            .put("text", snap.progressText)
+        root.put("processing", processing)
+
+        val queueArray = JSONArray()
+        snap.queue.forEach { q ->
+            queueArray.put(
+                JSONObject()
+                    .put("name", q.name)
+                    .put("size", q.sizeLabel)
+                    .put("kind", q.kind),
+            )
         }
-        append("],")
-        append("\"outputs\":${buildOutputsJsonArray(snap.outputs)}")
-        append('}')
+        root.put("queue", queueArray)
+        root.put("outputs", buildOutputsJsonArray(snap.outputs))
+
+        val xferArray = JSONArray()
+        (snap.receivedTransfers.ifEmpty { recentReceived.values.sortedByDescending { it.receivedAtMs } })
+            .take(25)
+            .forEach { xfer ->
+                xferArray.put(
+                    JSONObject()
+                        .put("name", xfer.name)
+                        .put("relativePath", xfer.relativePath)
+                        .put("size", SizeUtils.formatSize(xfer.sizeBytes))
+                        .put("destination", xfer.destinationLabel),
+                )
+            }
+        root.put("transfers", xferArray)
+        return root.toString()
     }
 
-    private fun buildOutputsJsonArray(items: List<SqueezeResultItem>): String = buildString {
-        append('[')
+    private fun buildOutputsJsonArray(items: List<SqueezeResultItem>): JSONArray {
+        val array = JSONArray()
         items.forEachIndexed { idx, item ->
-            if (idx > 0) append(',')
             val pct = if (item.inputBytes > 0L && item.outputBytes < item.inputBytes) {
                 (((item.inputBytes - item.outputBytes).toDouble() / item.inputBytes) * 100.0).toInt()
             } else {
                 0
             }
-            append(
-                "{\"index\":$idx,\"name\":\"${escapeJson(item.displayName)}\"," +
-                    "\"size\":\"${escapeJson(SizeUtils.formatSize(item.outputBytes))}\"," +
-                    "\"savedPct\":$pct,\"note\":\"${escapeJson(item.note)}\"}",
+            array.put(
+                JSONObject()
+                    .put("index", idx)
+                    .put("name", item.displayName)
+                    .put("size", SizeUtils.formatSize(item.outputBytes))
+                    .put("savedPct", pct)
+                    .put("note", item.note),
             )
         }
-        append(']')
+        return array
     }
 
-    private fun escapeJson(raw: String): String = raw
-        .replace("\\", "\\\\")
-        .replace("\"", "\\\"")
-        .replace("\n", " ")
-        .replace("\r", "")
+    private fun safeDeviceHostLabel(): String {
+        val model = android.os.Build.MODEL.orEmpty().ifBlank { "squeeze" }
+        return model.lowercase(Locale.US)
+            .replace(Regex("[^a-z0-9-]"), "-")
+            .replace(Regex("-{2,}"), "-")
+            .trim('-')
+            .take(32)
+            .ifBlank { "squeeze-phone" }
+    }
 
     companion object {
+        private const val MAX_CONCURRENT_CONNECTIONS = 16
+        private const val SOCKET_BACKLOG = 32
+        private const val DEFAULT_START_PORT = 8765
+        private const val DEFAULT_IDLE_TIMEOUT_MS = 5 * 60 * 1000L
+        private const val IDLE_POLL_INTERVAL_MS = 15_000L
+
         private val random = SecureRandom()
 
-        fun generateFourDigitPin(): String = String.format(java.util.Locale.US, "%04d", 1000 + random.nextInt(9000))
+        fun generateSessionPin(): String =
+            String.format(Locale.US, "%08d", 10_000_000 + random.nextInt(90_000_000))
 
-        fun sanitizeUploadName(rawName: String): String {
-            val base = rawName.substringAfterLast('/').substringAfterLast('\\')
-                .trim()
-                .trimStart('.')
-            val cleaned = base.replace(Regex("[^A-Za-z0-9._ -]"), "_")
-                .replace(Regex("_{2,}"), "_")
-                .take(120)
-                .trim()
-            return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") {
-                "file_${System.currentTimeMillis()}"
-            } else {
-                cleaned
-            }
+        fun generatePairingKey(): String {
+            val raw = ByteArray(32)
+            random.nextBytes(raw)
+            return java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(raw)
         }
+
+        fun buildSessionCookieHeader(pin: String, secure: Boolean = false): String = buildString {
+            append("squeeze_pin=").append(pin).append("; Path=/; HttpOnly; SameSite=Strict")
+            if (secure) append("; Secure")
+        }
+
+        fun buildKeyCookieHeader(key: String, secure: Boolean = false): String = buildString {
+            append("squeeze_key=").append(key).append("; Path=/; HttpOnly; SameSite=Strict")
+            if (secure) append("; Secure")
+        }
+
+        fun sanitizeUploadName(rawName: String): String =
+            InputStaging.sanitizeFileName(rawName, "file")
 
         fun extractQueryParam(queryString: String?, key: String): String? {
             if (queryString.isNullOrBlank()) return null
@@ -483,43 +1384,33 @@ class LanDropServer(
             queryString: String?,
             headerPin: String?,
             cookieHeader: String?,
+            expectedKey: String = "",
+            headerKey: String? = null,
         ): Boolean {
-            if (!pinEnabled || expectedPin.isBlank()) return true
-            if (headerPin == expectedPin) return true
-            if (extractQueryParam(queryString, "pin") == expectedPin) return true
-            if (extractCookie(cookieHeader, "squeeze_pin") == expectedPin) return true
+            if (!pinEnabled) return true
+            if (expectedKey.isNotBlank()) {
+                if (constantTimeEquals(headerKey, expectedKey)) return true
+                if (constantTimeEquals(extractQueryParam(queryString, "key"), expectedKey)) return true
+                if (constantTimeEquals(extractCookie(cookieHeader, "squeeze_key"), expectedKey)) return true
+            }
+            if (expectedPin.isNotBlank()) {
+                if (constantTimeEquals(headerPin, expectedPin)) return true
+                if (constantTimeEquals(extractQueryParam(queryString, "pin"), expectedPin)) return true
+                if (constantTimeEquals(extractCookie(cookieHeader, "squeeze_pin"), expectedPin)) return true
+            }
             return false
         }
 
-        fun findAllLocalIpv4Addresses(): List<String> {
-            val interfaces = runCatching { NetworkInterface.getNetworkInterfaces() }.getOrNull() ?: return emptyList()
-            val candidates = mutableListOf<Pair<Int, String>>()
-            while (interfaces.hasMoreElements()) {
-                val iface = interfaces.nextElement()
-                val ifaceName = iface.name.lowercase()
-                if (!iface.isUp || iface.isLoopback || iface.isVirtual) continue
-                if (ifaceName.startsWith("tun") || ifaceName.startsWith("ppp") ||
-                    ifaceName.startsWith("dummy") || ifaceName.startsWith("rmnet")
-                ) {
-                    continue
-                }
-                val addrs = iface.inetAddresses
-                while (addrs.hasMoreElements()) {
-                    val addr = addrs.nextElement()
-                    if (addr is Inet4Address && !addr.isLoopbackAddress && addr.isSiteLocalAddress) {
-                        val ip = addr.hostAddress ?: continue
-                        val score = when {
-                            ifaceName.startsWith("wlan") || ifaceName.startsWith("swlan") || ifaceName.startsWith("ap") -> 4
-                            ip.startsWith("192.168.") -> 3
-                            ifaceName.startsWith("eth") || ifaceName.startsWith("rndis") || ifaceName.startsWith("usb") -> 2
-                            else -> 1
-                        }
-                        candidates.add(score to ip)
-                    }
-                }
-            }
-            return candidates.sortedByDescending { it.first }.map { it.second }.distinct()
+        private fun constantTimeEquals(a: String?, b: String?): Boolean {
+            if (a == null || b == null || a.isEmpty() || b.isEmpty()) return false
+            return MessageDigest.isEqual(
+                a.toByteArray(StandardCharsets.UTF_8),
+                b.toByteArray(StandardCharsets.UTF_8),
+            )
         }
+
+        fun findAllLocalIpv4Addresses(): List<String> =
+            TransferStorage.findAllNetworkEndpoints().map { it.ip }
 
         fun findLocalIpv4Address(): String? = findAllLocalIpv4Addresses().firstOrNull()
 
@@ -529,11 +1420,11 @@ class LanDropServer(
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Squeeze LAN Console</title>
+<title>Squeeze LAN Transfer</title>
 <style>
   :root { color-scheme: dark; }
   body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #0a0e12; color: #f1f5f9; display: flex; justify-content: center; padding: 20px 14px; }
-  .wrap { width: 100%; max-width: 600px; display: flex; flex-direction: column; gap: 14px; }
+  .wrap { width: 100%; max-width: 620px; display: flex; flex-direction: column; gap: 14px; }
   .card { background: #131a20; border: 1px solid #232e38; border-radius: 20px; padding: 18px; }
   .top { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
   .badge { display: inline-block; background: #0e4f49; color: #c2f2eb; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; }
@@ -550,8 +1441,8 @@ class LanDropServer(
   .pill { background: #0e4f49; color: #c2f2eb; border-radius: 999px; padding: 2px 8px; font-size: 11px; font-weight: 700; margin-left: 6px; }
   .bar-bg { width: 100%; height: 8px; background: #1e2832; border-radius: 999px; overflow: hidden; margin-top: 8px; display: none; }
   .bar-fill { height: 100%; width: 0%; background: #4fd8c8; transition: width 0.12s linear; }
-  .pin-box { display: none; gap: 8px; margin-top: 12px; align-items: center; }
-  .pin-input { width: 120px; padding: 10px 12px; border-radius: 12px; border: 1px solid #334155; background: #0e1318; color: #f1f5f9; font-size: 16px; letter-spacing: 4px; text-align: center; }
+  .pin-box { display: flex; gap: 8px; margin-top: 12px; align-items: center; }
+  .pin-input { width: 180px; padding: 10px 12px; border-radius: 12px; border: 1px solid #334155; background: #0e1318; color: #f1f5f9; font-size: 16px; letter-spacing: 3px; text-align: center; }
   #status { margin-top: 10px; font-size: 13px; color: #4fd8c8; min-height: 18px; }
 </style>
 </head>
@@ -559,10 +1450,10 @@ class LanDropServer(
 <div class="wrap">
   <div id="pinCard" class="card" style="display:none">
     <span class="badge">PIN Protected</span>
-    <h1>Enter 4-Digit Session PIN</h1>
-    <p>Shown on the Squeeze LAN Wi-Fi Drop dialog on your phone.</p>
-    <div class="pin-box" style="display:flex">
-      <input id="pinInput" class="pin-input" maxlength="4" inputmode="numeric" placeholder="0000" />
+    <h1>Enter 8-Digit Session PIN</h1>
+    <p>Shown on your Squeeze phone screen.</p>
+    <div class="pin-box">
+      <input id="pinInput" class="pin-input" maxlength="8" inputmode="numeric" placeholder="00000000" />
       <button class="btn" onclick="submitPin()">Unlock</button>
     </div>
     <div id="pinErr" class="meta" style="color:#f87171;margin-top:8px"></div>
@@ -571,23 +1462,28 @@ class LanDropServer(
   <div id="consoleMain" class="wrap" style="padding:0">
     <div class="card">
       <div class="top">
-        <span class="badge">Local Wi-Fi Only</span>
+        <span class="badge" id="destBadge">Direct LAN Stream</span>
         <button id="cancelUploadBtn" class="btn ghost" style="display:none" onclick="cancelUpload()">Cancel Upload</button>
       </div>
-      <h1>Squeeze LAN Console</h1>
-      <p>Send photos/PDFs to your phone, trigger compression remotely, or pull finished outputs back.</p>
+      <h1>Squeeze LAN Transfer</h1>
+      <p>No file size cap. Large files stream in parallel 8 MB resumable chunks straight to phone storage.</p>
       <div id="drop" class="drop">
         <div style="font-weight:600;margin-bottom:6px">Drop files here or click to choose</div>
-        <div class="meta">JPG, PNG, WebP, PDF (up to 150 MB per file)</div>
-        <input id="picker" type="file" multiple accept="image/*,application/pdf,.pdf" style="display:none" />
+        <div class="meta">Unlimited size • Resumable parallel chunks for files over 16 MB</div>
+        <input id="picker" type="file" multiple style="display:none" />
       </div>
       <div id="uploadBarWrap" class="bar-bg"><div id="uploadBar" class="bar-fill"></div></div>
       <div id="status"></div>
     </div>
 
+    <div id="xferCard" class="card" style="display:none">
+      <div style="font-weight:700">Saved on Phone (<span id="xCount">0</span>)</div>
+      <div id="xferList" style="margin-top:6px"></div>
+    </div>
+
     <div class="card">
       <div class="top">
-        <div style="font-weight:700">Phone Queue (<span id="qCount">0</span>)</div>
+        <div style="font-weight:700">Compress Queue (<span id="qCount">0</span>)</div>
         <button id="squeezeBtn" class="btn" style="display:none" onclick="triggerSqueeze()">Squeeze Now</button>
       </div>
       <div id="procBarWrap" class="bar-bg"><div id="procBar" class="bar-fill"></div></div>
@@ -606,16 +1502,19 @@ class LanDropServer(
 </div>
 <script>
 const urlParams = new URLSearchParams(window.location.search);
-let activePin = urlParams.get('pin') || sessionStorage.getItem('squeeze_pin') || '';
-if (urlParams.get('pin')) { sessionStorage.setItem('squeeze_pin', activePin); }
+if ((urlParams.has('pin') || urlParams.has('key') || urlParams.has('fp')) && window.history && window.history.replaceState) {
+  window.history.replaceState({}, '', window.location.pathname);
+}
 
+const CHUNK_THRESHOLD = 16 * 1024 * 1024;
+const CHUNK_SIZE = 8 * 1024 * 1024;
 const drop = document.getElementById('drop');
 const picker = document.getElementById('picker');
 const statusEl = document.getElementById('status');
 const uploadBarWrap = document.getElementById('uploadBarWrap');
 const uploadBar = document.getElementById('uploadBar');
 const cancelUploadBtn = document.getElementById('cancelUploadBtn');
-let currentXhr = null;
+let activeAborters = [];
 let uploadAborted = false;
 
 drop.onclick = () => picker.click();
@@ -624,44 +1523,40 @@ drop.ondragleave = () => drop.classList.remove('drag');
 drop.ondrop = e => { e.preventDefault(); drop.classList.remove('drag'); uploadFiles(e.dataTransfer.files); };
 picker.onchange = () => uploadFiles(picker.files);
 
-function authHeaders(extra) {
-  const h = Object.assign({}, extra || {});
-  if (activePin) h['X-Squeeze-Pin'] = activePin;
-  return h;
-}
-function pinQuery() { return activePin ? ('?pin=' + encodeURIComponent(activePin)) : ''; }
-
 async function submitPin() {
   const pin = document.getElementById('pinInput').value.trim();
-  const res = await fetch('/auth', { method: 'POST', headers: { 'X-Squeeze-Pin': pin } });
+  const res = await fetch('/auth', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'X-Squeeze-Pin': pin },
+  });
   if (res.ok) {
-    activePin = pin;
-    sessionStorage.setItem('squeeze_pin', pin);
     document.getElementById('pinErr').textContent = '';
     refreshStatus();
   } else {
-    document.getElementById('pinErr').textContent = 'Incorrect PIN';
+    document.getElementById('pinErr').textContent = (await res.text()) || 'Incorrect PIN';
   }
 }
 
 function cancelUpload() {
   uploadAborted = true;
-  if (currentXhr) currentXhr.abort();
+  activeAborters.forEach(fn => { try { fn(); } catch (_) {} });
+  activeAborters = [];
 }
 
-function sendOneXhr(file, idx, total) {
+function sendSingleXhr(file, idx, total) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    currentXhr = xhr;
-    xhr.open('POST', '/upload' + pinQuery(), true);
-    if (activePin) xhr.setRequestHeader('X-Squeeze-Pin', activePin);
+    activeAborters = [() => xhr.abort()];
+    xhr.open('POST', '/upload', true);
+    xhr.withCredentials = true;
     xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name));
     xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
     xhr.upload.onprogress = e => {
       if (e.lengthComputable) {
         const pct = Math.round((e.loaded / e.total) * 100);
         uploadBar.style.width = pct + '%';
-        statusEl.textContent = 'Uploading ' + file.name + ' (' + (idx + 1) + '/' + total + ') • ' + pct + '%';
+        statusEl.textContent = 'Sending ' + file.name + ' (' + (idx + 1) + '/' + total + ') • ' + pct + '%';
       }
     };
     xhr.onload = () => (xhr.status >= 200 && xhr.status < 300) ? resolve() : reject(new Error(xhr.responseText || ('HTTP ' + xhr.status)));
@@ -669,6 +1564,66 @@ function sendOneXhr(file, idx, total) {
     xhr.onabort = () => reject(new Error('Cancelled'));
     xhr.send(file);
   });
+}
+
+async function sendChunkedParallel(file, idx, total) {
+  const initRes = await fetch('/api/v1/sessions', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      fileName: file.name,
+      mimeType: file.type || 'application/octet-stream',
+      totalSize: file.size,
+      chunkSize: CHUNK_SIZE,
+    }),
+  });
+  if (!initRes.ok) throw new Error((await initRes.text()) || ('HTTP ' + initRes.status));
+  const sess = await initRes.json();
+  const doneSet = new Set(sess.completedChunks || []);
+  const pending = [];
+  for (let i = 0; i < sess.totalChunks; i++) {
+    if (!doneSet.has(i)) pending.push(i);
+  }
+  let finishedChunks = doneSet.size;
+  const controllers = new Set();
+  activeAborters = [() => controllers.forEach(c => c.abort())];
+
+  async function worker() {
+    while (pending.length && !uploadAborted) {
+      const ci = pending.shift();
+      const start = ci * sess.chunkSize;
+      const end = Math.min(file.size, start + sess.chunkSize);
+      const blob = file.slice(start, end);
+      const ctrl = new AbortController();
+      controllers.add(ctrl);
+      try {
+        const putRes = await fetch('/api/v1/sessions/' + sess.sessionId + '/chunks/' + ci, {
+          method: 'PUT',
+          credentials: 'same-origin',
+          signal: ctrl.signal,
+          body: blob,
+        });
+        if (!putRes.ok) throw new Error((await putRes.text()) || ('Chunk ' + ci + ' failed'));
+        finishedChunks++;
+        const pct = Math.round((finishedChunks / sess.totalChunks) * 100);
+        uploadBar.style.width = pct + '%';
+        statusEl.textContent = 'Sending ' + file.name + ' (' + (idx + 1) + '/' + total + ') • ' + pct + '%';
+      } finally {
+        controllers.delete(ctrl);
+      }
+    }
+  }
+
+  const workers = Array.from({ length: Math.min(4, Math.max(1, pending.length)) }, () => worker());
+  await Promise.all(workers);
+  if (uploadAborted) throw new Error('Cancelled');
+
+  const commitRes = await fetch('/api/v1/sessions/' + sess.sessionId + '/commit', {
+    method: 'POST',
+    credentials: 'same-origin',
+  });
+  if (!commitRes.ok) throw new Error((await commitRes.text()) || 'Commit failed');
 }
 
 async function uploadFiles(files) {
@@ -681,18 +1636,22 @@ async function uploadFiles(files) {
     if (uploadAborted) break;
     uploadBar.style.width = '0%';
     try {
-      await sendOneXhr(files[i], i, files.length);
+      if (files[i].size > CHUNK_THRESHOLD) {
+        await sendChunkedParallel(files[i], i, files.length);
+      } else {
+        await sendSingleXhr(files[i], i, files.length);
+      }
       sent++;
     } catch (err) {
       statusEl.textContent = files[i].name + ': ' + err.message;
       break;
     }
   }
-  currentXhr = null;
+  activeAborters = [];
   cancelUploadBtn.style.display = 'none';
   uploadBarWrap.style.display = 'none';
   if (!uploadAborted && sent === files.length) {
-    statusEl.textContent = 'Sent ' + sent + ' file(s) to Squeeze queue.';
+    statusEl.textContent = 'Transferred ' + sent + ' file(s) to phone.';
   }
   picker.value = '';
   refreshStatus();
@@ -701,7 +1660,7 @@ async function uploadFiles(files) {
 async function triggerSqueeze() {
   const btn = document.getElementById('squeezeBtn');
   btn.disabled = true;
-  const res = await fetch('/squeeze' + pinQuery(), { method: 'POST', headers: authHeaders() });
+  const res = await fetch('/squeeze', { method: 'POST', credentials: 'same-origin' });
   if (!res.ok) statusEl.textContent = await res.text();
   refreshStatus();
 }
@@ -710,15 +1669,21 @@ function esc(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').re
 
 async function refreshStatus() {
   try {
-    const res = await fetch('/status' + pinQuery(), { headers: authHeaders() });
-    if (res.status === 401) {
+    const res = await fetch('/status', { credentials: 'same-origin' });
+    if (res.status === 401 || res.status === 429) {
       document.getElementById('pinCard').style.display = 'block';
       document.getElementById('consoleMain').style.display = 'none';
+      if (res.status === 429) {
+        document.getElementById('pinErr').textContent = await res.text();
+      }
       return;
     }
     const data = await res.json();
     document.getElementById('pinCard').style.display = 'none';
     document.getElementById('consoleMain').style.display = 'flex';
+    if (data.destinationLabel) {
+      document.getElementById('destBadge').textContent = 'Target: ' + data.destinationLabel;
+    }
 
     const qCount = data.queue ? data.queue.length : 0;
     document.getElementById('qCount').textContent = qCount;
@@ -738,6 +1703,14 @@ async function refreshStatus() {
       procText.textContent = '';
     }
 
+    const xfers = data.transfers || [];
+    const xCard = document.getElementById('xferCard');
+    xCard.style.display = xfers.length ? 'block' : 'none';
+    document.getElementById('xCount').textContent = xfers.length;
+    document.getElementById('xferList').innerHTML = xfers.map(x =>
+      '<div class="row"><div style="min-width:0"><div class="name">' + esc(x.name) + '</div><div class="meta">' + esc(x.size) + ' • ' + esc(x.destination) + '</div></div></div>'
+    ).join('');
+
     const qEl = document.getElementById('queueList');
     qEl.innerHTML = qCount ? data.queue.map(q =>
       '<div class="row"><div style="min-width:0"><div class="name">' + esc(q.name) + '</div><div class="meta">' + esc(q.kind) + ' • ' + esc(q.size) + '</div></div></div>'
@@ -746,7 +1719,7 @@ async function refreshStatus() {
     const outs = data.outputs || [];
     document.getElementById('oCount').textContent = outs.length;
     const zipBtn = document.getElementById('zipBtn');
-    zipBtn.href = '/download-all.zip' + pinQuery();
+    zipBtn.href = '/download-all.zip';
     zipBtn.style.display = outs.length > 1 ? 'inline-flex' : 'none';
 
     const outEl = document.getElementById('outputs');
@@ -754,7 +1727,7 @@ async function refreshStatus() {
       '<div class="row"><div style="min-width:0;flex:1"><div class="name">' + esc(it.name) +
       (it.savedPct > 0 ? '<span class="pill">-' + it.savedPct + '%</span>' : '') +
       '</div><div class="meta">' + esc(it.size) + (it.note ? ' • ' + esc(it.note) : '') +
-      '</div></div><a class="btn" href="/download/' + it.index + pinQuery() + '">Save</a></div>'
+      '</div></div><a class="btn" href="/download/' + it.index + '">Save</a></div>'
     ).join('') : '<p>Waiting for outputs...</p>';
   } catch (_) {}
 }

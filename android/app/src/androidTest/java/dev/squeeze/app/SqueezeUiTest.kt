@@ -57,6 +57,9 @@ class SqueezeUiTest {
 
     @Test
     fun organizedWorkspaceLanDropSheetsAndSourceGroupedRecordsWork() {
+        composeRule.waitUntil(timeoutMillis = 10_000L) {
+            composeRule.onAllNodesWithText("Squeeze").fetchSemanticsNodes().isNotEmpty()
+        }
         composeRule.onNodeWithText("Squeeze").assertIsDisplayed()
         composeRule.onNodeWithText("Compress").assertIsDisplayed()
         composeRule.onNodeWithText("Records").assertIsDisplayed()
@@ -65,11 +68,17 @@ class SqueezeUiTest {
         composeRule.onNodeWithText("Scan Pages").assertIsDisplayed()
         composeRule.onNodeWithText("LAN Drop").assertIsDisplayed()
 
-        // Tap clearly labeled LAN Drop tile -> Keep Running banner -> Stop
+        // Tap clearly labeled LAN Drop tile -> verify TLS/Browser/Destination controls -> Keep Running -> Stop
         composeRule.onNodeWithText("LAN Drop").performClick()
         composeRule.waitUntil(timeoutMillis = 5_000L) {
             composeRule.onAllNodesWithText("Keep Running").fetchSemanticsNodes().isNotEmpty()
         }
+        composeRule.onNodeWithText("CLI & QR (TLS)").assertIsDisplayed()
+        composeRule.onNodeWithText("Browser (HTTP)").performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            composeRule.onAllNodesWithText("Require 8-digit PIN").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithText("CLI & QR (TLS)").performClick()
         composeRule.onNodeWithText("Keep Running").performClick()
         composeRule.onNodeWithText("Stop").assertIsDisplayed()
         composeRule.onNodeWithText("Stop").performClick()
@@ -153,5 +162,40 @@ class SqueezeUiTest {
         composeRule.onNodeWithText("Camera Scan").assertIsDisplayed()
         composeRule.onNodeWithText("ui_scan_receipt.pdf").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("ui_scan_receipt.jpg").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun pdfToolboxTabShowsAllToolsAndOpensWorkspace() {
+        composeRule.onNodeWithText("Tools").performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            composeRule.onAllNodesWithText("Organize Pages").fetchSemanticsNodes().isNotEmpty()
+        }
+        listOf(
+            "Organize Pages",
+            "Merge PDFs",
+            "Split PDF",
+            "Page Numbers",
+            "Signature Stamp",
+            "Watermark",
+            "PDF to Images",
+            "Password Protect",
+            "Unlock PDF",
+        ).forEach { title ->
+            composeRule.onNodeWithText(title).performScrollTo().assertIsDisplayed()
+        }
+
+        composeRule.onNodeWithText("Signature Stamp").performScrollTo().performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            composeRule.onAllNodesWithText("Add PDF").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithText("Source PDF").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("All tools").performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            composeRule.onAllNodesWithText("PDF Toolbox").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithText("Compress").performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            composeRule.onAllNodesWithText("Scan Pages").fetchSemanticsNodes().isNotEmpty()
+        }
     }
 }

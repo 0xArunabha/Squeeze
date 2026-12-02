@@ -50,15 +50,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.FlashOff
-import androidx.compose.material.icons.rounded.FlashOn
-import androidx.compose.material.icons.rounded.GridOff
-import androidx.compose.material.icons.rounded.GridOn
-import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -356,7 +349,9 @@ fun LiveScannerOverlay(
                                     capturePage()
                                 }
                             }
-                        } catch (_: Throwable) {
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Exception) {
                             // Ignore malformed single frame
                         } finally {
                             imageProxy.close()
@@ -374,7 +369,7 @@ fun LiveScannerOverlay(
                     boundCamera = cam
                     imageCapture = captureUseCase
                     cameraError = null
-                } catch (err: Throwable) {
+                } catch (err: Exception) {
                     cameraError = err.message ?: "Unable to start camera preview"
                 }
             },
@@ -430,7 +425,7 @@ fun LiveScannerOverlay(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Icon(
-                            Icons.Rounded.AutoAwesome,
+                            AppIcons.Rounded.AutoAwesome,
                             contentDescription = null,
                             tint = Color.White,
                             modifier = Modifier.size(16.dp),
@@ -447,7 +442,7 @@ fun LiveScannerOverlay(
                 Row {
                     IconButton(onClick = { showGrid = !showGrid }) {
                         Icon(
-                            if (showGrid) Icons.Rounded.GridOn else Icons.Rounded.GridOff,
+                            if (showGrid) AppIcons.Rounded.GridOn else AppIcons.Rounded.GridOff,
                             contentDescription = "Toggle grid",
                             tint = Color.White,
                         )
@@ -455,7 +450,7 @@ fun LiveScannerOverlay(
                     if (boundCamera?.cameraInfo?.hasFlashUnit() == true) {
                         IconButton(onClick = { torchEnabled = !torchEnabled }) {
                             Icon(
-                                if (torchEnabled) Icons.Rounded.FlashOn else Icons.Rounded.FlashOff,
+                                if (torchEnabled) AppIcons.Rounded.FlashOn else AppIcons.Rounded.FlashOff,
                                 contentDescription = "Toggle torch",
                                 tint = if (torchEnabled) Color(0xFFFFD54F) else Color.White,
                             )
@@ -468,7 +463,7 @@ fun LiveScannerOverlay(
                         },
                     ) {
                         Icon(
-                            Icons.Rounded.PhotoCamera,
+                            AppIcons.Rounded.PhotoCamera,
                             contentDescription = "Use system camera",
                             tint = Color.White,
                         )
@@ -502,7 +497,7 @@ fun LiveScannerOverlay(
                                 onFallbackSystemCamera()
                             },
                         ) {
-                            Icon(Icons.Rounded.CameraAlt, contentDescription = null)
+                            Icon(AppIcons.Rounded.CameraAlt, contentDescription = null)
                             Spacer(Modifier.width(8.dp))
                             Text("Open System Camera")
                         }
